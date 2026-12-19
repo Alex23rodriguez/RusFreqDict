@@ -672,22 +672,48 @@ def contextual_diversity(
     if cache_path is not None and cache_path.exists():
         return pl.read_parquet(cache_path)
 
-    docs = sources.parse_opus_ids(ids_path)
-    doc_counts = sources.parse_document_index(docs)
+    # Stream the .ids file rather than materialising it: it is 1.3 GB and
+    # only the run-length-collapsed document boundaries are needed.
+    doc_counts = sources.parse_document_index(sources.iter_opus_docs(ids_path))
 
     # Word counts per document, and the sqrt-weighted score.
     per_doc_total: dict[str, int] = {}
     per_doc_sqrt: dict[str, float] = {}
 
+    # pymorphy's parse() is the bottleneck: 18.6M sentences x ~8 words is
+    # ~150M lookups. A memoisation cache turns that into a dictionary lookup
+    # for every word after its first sighting, which is the overwhelming
+    # majority -- subtitle vocabulary is highly repetitive.
+    cache: dict[str, str] = {}
+
+    def lemma_of(word: str) -> str | None:
+        """Normalise and lemmatise a token, memoised."""
+        hit = cache.get(word)
+        if hit is not None:
+            return hit
+        if not is_russian_word(word):
+            cache[word] = ""
+            return None
+        lemma = strip_stress(word)
+        parsed = morph.parse(lemma)
+        if parsed:
+            lemma = parsed[0].normal_form
+        cache[word] = lemma
+        return lemma
+
+    # Documents arrive as runs of N consecutive lines. Walk the text once,
+    # switching to the next document when the current run is exhausted.
+    doc_iter = iter(doc_counts)
+    current = next(doc_iter, None)
+    remaining = current[1] if current else 0
+
     with text_path.open(encoding="utf-8", errors="replace") as handle:
-        doc_i = 0
-        remaining = doc_counts[0][1] if doc_counts else 0
         for line in handle:
             if remaining == 0:
-                doc_i += 1
-                if doc_i >= len(doc_counts):
+                current = next(doc_iter, None)
+                if current is None:
                     break
-                remaining = doc_counts[doc_i][1]
+                remaining = current[1]
             remaining -= 1
 
             words = line.split()
@@ -698,13 +724,9 @@ def contextual_diversity(
             # to per-document counts rather than to the global total.
             local: dict[str, int] = {}
             for word in words:
-                if not is_russian_word(word):
-                    continue
-                lemma = strip_stress(word)
-                parsed = morph.parse(lemma)
-                if parsed:
-                    lemma = parsed[0].normal_form
-                local[lemma] = local.get(lemma, 0) + 1
+                lemma = lemma_of(word)
+                if lemma:
+                    local[lemma] = local.get(lemma, 0) + 1
 
             for lemma, count in local.items():
                 per_doc_total[lemma] = per_doc_total.get(lemma, 0) + 1

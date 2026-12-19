@@ -250,19 +250,37 @@ def parse_opus_ids(path: Path) -> list[str]:
     return docs
 
 
-def parse_document_index(docs: list[str]) -> list[tuple[str, int]]:
+def iter_opus_docs(path: Path):
+    """Yield the source document path for each sentence, streaming.
+
+    The .ids file is 1.3 GB, so it is read line by line rather than loaded.
+    """
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            parts = line.rstrip("\n").split("\t")
+            if parts and parts[0]:
+                yield parts[0]
+
+
+def parse_document_index(docs):
     """Collapse a per-sentence document list into (document, sentence count).
 
     Documents appear in runs, so a run-length collapse gives the number of
-    sentences per document without re-reading the text.
+    sentences per document without re-reading the text. Yields as it goes so
+    the caller never holds the full list.
     """
-    counts: list[tuple[str, int]] = []
+    current: str | None = None
+    count = 0
     for doc in docs:
-        if counts and counts[-1][0] == doc:
-            counts[-1] = (doc, counts[-1][1] + 1)
+        if doc == current:
+            count += 1
         else:
-            counts.append((doc, 1))
-    return counts
+            if current is not None:
+                yield current, count
+            current = doc
+            count = 1
+    if current is not None:
+        yield current, count
 
 
 # ---------------------------------------------------------------------------
