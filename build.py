@@ -50,13 +50,50 @@ ASSETS_DIR = PROJECT_DIR / "assets"
 DATA_DIR = PROJECT_DIR / "data"
 DATA_PATH = ASSETS_DIR / "data.parquet"
 
-# Frequency weights. Wikipedia is the most reliable general-purpose corpus for
-# "which words would a reader of the language actually meet", so it leads.
-WEIGHTS = {
-    "pushkin": 0.25,
-    "wikipedia": 0.55,
-    "opensub": 0.20,
-}
+CONFIG_PATH = PROJECT_DIR / "config.toml"
+
+
+def load_weights(config_path: Path | None = None) -> dict[str, float]:
+    """Read the corpus blending weights from config.toml.
+
+    The subtitle corpus leads by default because it is the only source of
+    spoken dialogue. Weights live in a config file so they can be retuned
+    without editing the pipeline -- see docs/RESEARCH.md.
+    """
+    path = config_path or CONFIG_PATH
+    if not path.exists():
+        return {"pushkin": 0.15, "wikipedia": 0.35, "opensub": 0.50}
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+        import tomli as tomllib
+
+    with path.open("rb") as handle:
+        config = tomllib.load(handle)
+
+    weights = dict(config.get("weights", {}))
+    required = ("pushkin", "wikipedia", "opensub")
+    if not all(k in weights for k in required):
+        raise ValueError(
+            f"{path} must define weights for: {', '.join(required)}"
+        )
+    return {k: float(weights[k]) for k in required}
+
+
+def load_min_ipm(config_path: Path | None = None) -> float:
+    """Minimum items-per-million for a word to enter the table."""
+    path = config_path or CONFIG_PATH
+    if not path.exists():
+        return 0.0
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover
+        import tomli as tomllib
+
+    with path.open("rb") as handle:
+        config = tomllib.load(handle)
+    return float(config.get("min_ipm", 0.0))
 
 STRESS_MARK = re.compile(r"́|̀|ͯ")
 VOWELS = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
@@ -418,11 +455,12 @@ def build(force_download: bool = False) -> pl.DataFrame:
         (pl.col("amount_pushkin").fill_null(0)).alias("amount_pushkin"),
     )
 
+    weights = load_weights()
     frame = frame.with_columns(
         (
-            pl.col("ipm_pushkin") * WEIGHTS["pushkin"]
-            + pl.col("ipm_wikipedia") * WEIGHTS["wikipedia"]
-            + pl.col("ipm_opensub") * WEIGHTS["opensub"]
+            pl.col("ipm_pushkin") * weights["pushkin"]
+            + pl.col("ipm_wikipedia") * weights["wikipedia"]
+            + pl.col("ipm_opensub") * weights["opensub"]
         ).alias("ipm")
     )
 
@@ -462,7 +500,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
 
     # The lemma is a tiebreaker so the ranking is deterministic across
     # rebuilds -- without it, rows with equal ipm can swap places.
-    frame = frame.filter(pl.col("ipm") > 0).sort(
+    frame = frame.filter(pl.col("ipm") >= load_min_ipm()).sort(
         ["ipm", "lemma"], descending=[True, False]
     )
 

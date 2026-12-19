@@ -41,15 +41,22 @@ rather than re-doing the whole pipeline.
 
 ### How the score is blended
 
-Each corpus is normalised to items-per-million, then combined:
+Each corpus is normalised to items-per-million, then combined. The weights
+live in `config.toml` so they can be retuned without touching the pipeline:
 
 ```
-ipm = 0.25 * ipm_pushkin + 0.55 * ipm_wikipedia + 0.20 * ipm_opensub
+ipm = 0.15 * ipm_pushkin + 0.35 * ipm_wikipedia + 0.50 * ipm_opensub
 ```
 
-Wikipedia leads because it best represents "words a reader of the language
-actually meets"; the children's corpus pulls in vocabulary that Wikipedia
-under-represents; OpenSubtitles catches everyday spoken phrasing.
+Subtitles lead because this project targets **conversational** Russian, and
+subtitles are the only source of spoken dialogue. Wikipedia is written
+encyclopedic prose and DetCorpus is literary prose — different registers,
+different vocabulary. Subtitles are also noisy (translationese, mis-tagged
+files), so they don't take the whole weight: Wikipedia contributes the written
+register and sanity-checks words that only show up in sloppy subtitles.
+
+See `docs/RESEARCH.md` for the reasoning and for how this compares to
+Refold's deck-building method.
 
 `freq` is that score rescaled so the most common lemma is `1.0` — it's the
 convenient number for ranking candidates in a deck.
@@ -130,6 +137,17 @@ Example response:
 ]
 ```
 
+## Compared to Refold
+
+Refold's decks are frequency-dictionary-based but then **human-curated**: a
+native speaker works through ~1200 words and sentences, fixes unnatural
+phrasing, removes bad entries, and records audio — 15-20 hours per deck.
+
+The ranking here is the raw material for such a deck, not a finished one. It
+stops at frequency + part of speech + gloss + IPA; the expensive step
+(culling the awkward words, writing natural example sentences, recording
+audio) is still a human job.
+
 ## Tests
 
 ```sh
@@ -145,8 +163,11 @@ than fail.
 build.py            pipeline: fetch -> lemmatise -> merge -> enrich -> parquet
 sources.py          source URLs, download and parse helpers
 run.py              FastAPI app
+config.toml         corpus blending weights
+docs/RESEARCH.md    research notes: weighting rationale, Refold comparison
 templates/index.html  lookup page
 tests/              pytest suite
 data/raw/           cached source downloads (gitignored)
+data/cache/         intermediate build caches (gitignored)
 assets/data.parquet  the built table
 ```

@@ -1,0 +1,22 @@
+# Frequency blending weights.
+#
+# Each corpus is normalised to items-per-million before blending, so these
+# weights are relative shares of the final score rather than raw multipliers.
+#
+# The subtitle corpus leads because it is the only source of *spoken*
+# dialogue. Wikipedia is written encyclopedic prose and DetCorpus is literary
+# prose -- different registers, different vocabulary. Subtitles are also noisy
+# (translationese, mis-tagged files), so they do not take the whole weight:
+# Wikipedia contributes the written register and sanity-checks words that
+# only show up in sloppy subtitles.
+#
+# See docs/RESEARCH.md for the reasoning and for the Refold comparison.
+
+[weights]
+pushkin = 0.15
+wikipedia = 0.35
+opensub = 0.50
+
+# Minimum items-per-million for a word to enter the table at all. Keeps
+# one-off tokens out of the ranking.
+min_ipm = 0.0

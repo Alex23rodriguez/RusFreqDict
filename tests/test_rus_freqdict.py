@@ -257,3 +257,25 @@ def test_function_words_are_flagged():
         assert lemma in function, f"{lemma} should be a function word"
     for lemma in ["вода", "дом", "думать", "красивый", "работать"]:
         assert lemma not in function, f"{lemma} should not be a function word"
+
+def test_weights_load_from_config():
+    """The corpus weights come from config.toml, not hardcoded."""
+    weights = build.load_weights()
+    assert set(weights) == {"pushkin", "wikipedia", "opensub"}
+    assert all(v >= 0 for v in weights.values())
+    assert abs(sum(weights.values()) - 1.0) < 1e-9
+    # Subtitles lead: this project targets conversational Russian.
+    assert weights["opensub"] > weights["wikipedia"] > weights["pushkin"]
+
+
+def test_weights_fall_back_when_config_missing(tmp_path):
+    weights = build.load_weights(tmp_path / "nope.toml")
+    assert set(weights) == {"pushkin", "wikipedia", "opensub"}
+    assert abs(sum(weights.values()) - 1.0) < 1e-9
+
+
+def test_weights_reject_incomplete_config(tmp_path):
+    bad = tmp_path / "config.toml"
+    bad.write_text("[weights]\npushkin = 1.0\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        build.load_weights(bad)
