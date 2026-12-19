@@ -45,18 +45,38 @@ Each corpus is normalised to items-per-million, then combined. The weights
 live in `config.toml` so they can be retuned without touching the pipeline:
 
 ```
-ipm = 0.15 * ipm_pushkin + 0.35 * ipm_wikipedia + 0.50 * ipm_opensub
+ipm = 0.10 * ipm_pushkin + 0.25 * ipm_wikipedia + 0.50 * ipm_opensub + 0.15 * ipm_podcast
 ```
 
 Subtitles lead because this project targets **conversational** Russian, and
-subtitles are the only source of spoken dialogue. Wikipedia is written
-encyclopedic prose and DetCorpus is literary prose — different registers,
-different vocabulary. Subtitles are also noisy (translationese, mis-tagged
-files), so they don't take the whole weight: Wikipedia contributes the written
-register and sanity-checks words that only show up in sloppy subtitles.
+subtitles are the only large source of spoken dialogue. The podcast comes
+next: it is native and unscripted, where subtitles are translationese.
+Wikipedia is written encyclopedic prose and DetCorpus is literary prose —
+different registers, different vocabulary. Subtitles are also noisy, so they
+don't take the whole weight: Wikipedia contributes the written register and
+sanity-checks words that only show up in sloppy subtitles.
 
 See `docs/RESEARCH.md` for the reasoning and for how this compares to
 Refold's deck-building method.
+
+### Contextual diversity
+
+Frequency alone is a poor proxy for usefulness. A character name shouted
+5,000 times in one film outranks a word used across 500 different ones.
+
+**Contextual diversity** (Adelman, Brown & Quesada 2006) is the number of
+*distinct films* a word appears in. The OPUS release of OpenSubtitles ships a
+`.ids` companion that maps every subtitle sentence back to its source
+document, so the 26,151 Russian films are recoverable and the measure is
+computable. `spanishinput.com` uses it as its primary ranking criterion.
+
+The ranking itself is configurable in `config.toml`:
+
+| `ranking` | Effect |
+|---|---|
+| `frequency` | Rank purely by blended per-million frequency |
+| `cd` | Rank purely by contextual diversity |
+| `blend` | Average of the two ranks (default) |
 
 `freq` is that score rescaled so the most common lemma is `1.0` — it's the
 convenient number for ranking candidates in a deck.
@@ -90,11 +110,15 @@ Wiktionary lists are already lemmas.
 | `ipm` | Blended items per million |
 | `log` | `log10(ipm)` |
 | `rank` | Position in the blended ranking (1 = most common) |
+| `doc_freq` | Number of distinct films the word appears in |
+| `cd_score` | Contextual-diversity score (occurrences per film, square-root weighted) |
+| `cd_rank` | Position when ranked by contextual diversity alone |
 | `amount` | Raw occurrence count in Wikipedia + OpenSubtitles |
 | `amount_pushkin` | Raw occurrence count in the DetCorpus children's corpus |
 | `freq_pushkin` | Per-million frequency in the DetCorpus children's corpus |
 | `freq_wikipedia` | Count in Russian Wikipedia |
 | `freq_opensub` | Count in OpenSubtitles |
+| `freq_podcast` | Count in the Russian With Max podcast |
 | `rank_wiktionary` | Rank in the Wiktionary top-5000 appendix, if present |
 | `pos_wiktionary` | Part of speech from that appendix, if present |
 | `gloss_en` | English gloss from Wiktionary |
@@ -112,6 +136,8 @@ GET /api/top?limit=50             # most common words
 GET /api/top?pos=verb             # most common words of one part of speech
 GET /api/search?q=дом             # lemmas containing a substring
 GET /api/deck?limit=100           # study-ordered list (skips function words)
+GET /api/cd?limit=50               # ranked by contextual diversity
+GET /api/cd?min_docs=100           # only words in 100+ distinct films
 GET /                              # HTML lookup page
 ```
 

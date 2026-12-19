@@ -36,7 +36,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import time
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import polars as pl
@@ -221,13 +224,96 @@ def pos_from_tag(tag) -> str:
     return TAG_POS.get(tag_head(tag), "other")
 
 
+
+def _classify_chunk(args) -> list[tuple[str, str, bool]]:
+    """Classify a chunk of lemmas. Runs in a worker process."""
+    lemmas, kaikki_pos = args
+    morph = MorphAnalyzer()
+    out = []
+    for lemma in lemmas:
+        parsed = morph.parse(lemma)
+        label = None
+        function_tag = False
+        if parsed:
+            best = parsed[0]
+            label = pos_from_tag(best.tag)
+            function_tag = tag_head(best.tag) in FUNCTION_TAGS
+            if len(parsed) > 1 and parsed[1].score == best.score:
+                curated = kaikki_pos.get(lemma)
+                if curated:
+                    label = curated
+        else:
+            label = kaikki_pos.get(lemma)
+        if not label:
+            label = "other"
+        out.append((lemma, label, function_tag or label in FUNCTION_POS_LABELS))
+    return out
+
+
+def classify_missing(
+    lemmas: list[str], kaikki_pos: dict[str, str], workers: int | None = None
+) -> pl.DataFrame:
+    """Classify the lemmas that are missing from the cache.
+
+    pymorphy is CPU-bound, so the work is split across threads.
+
+    Returns a polars frame rather than a dict: a 3.4M-entry dict of dicts
+    is over a gigabyte of Python objects, which is enough to get the build
+    OOM-killed on an 8 GB machine.
+    """
+    if not lemmas:
+        return pl.DataFrame(
+            {"lemma": [], "pos": [], "is_function_word": []},
+            schema={"lemma": pl.String, "pos": pl.String, "is_function_word": pl.Boolean},
+        )
+
+    workers = workers or max(1, (os.cpu_count() or 2))
+    if workers == 1 or len(lemmas) < 50_000:
+        rows = _classify_chunk((lemmas, kaikki_pos))
+        return pl.DataFrame(
+            {
+                "lemma": [r[0] for r in rows],
+                "pos": [r[1] for r in rows],
+                "is_function_word": [r[2] for r in rows],
+            },
+            schema={"lemma": pl.String, "pos": pl.String, "is_function_word": pl.Boolean},
+        )
+
+    # Threads rather than processes: each pymorphy worker would need its own
+    # ~50 MB OpenCorpora dictionary, and the build already holds ~2.9 GB,
+    # so a process pool gets OOM-killed. The GIL is released inside
+    # pymorphy's parse, so threads still give real parallelism here.
+    size = (len(lemmas) + workers - 1) // workers
+    chunks = [
+        (lemmas[i : i + size], kaikki_pos) for i in range(0, len(lemmas), size)
+    ]
+
+    frames = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for result in pool.map(_classify_chunk, chunks):
+            frames.append(
+                pl.DataFrame(
+                    {
+                        "lemma": [r[0] for r in result],
+                        "pos": [r[1] for r in result],
+                        "is_function_word": [r[2] for r in result],
+                    },
+                    schema={
+                        "lemma": pl.String,
+                        "pos": pl.String,
+                        "is_function_word": pl.Boolean,
+                    },
+                )
+            )
+    return pl.concat(frames) if frames else pl.DataFrame()
+
 def classify_lemmas(
     lemmas: list[str],
     morph: MorphAnalyzer,
     kaikki_pos: dict[str, str] | None = None,
     cache_path: Path | None = None,
-) -> tuple[list[str], list[bool]]:
-    """Return (part of speech, is function word) for each lemma.
+) -> pl.DataFrame:
+    """Return a frame of ``lemma``, ``pos`` and ``is_function_word``.
 
     pymorphy is the primary source because the Wiktionary appendix labels
     every preposition, conjunction and particle as "other" -- it has no
@@ -239,62 +325,40 @@ def classify_lemmas(
     because the two parses score identically. The Kaikki extract carries a
     curated part of speech for each entry, so it breaks those ties.
 
-    Classifying every lemma takes a couple of minutes, so the result is
-    cached to parquet and keyed by the lemma list.
+    The result is cached to parquet, keyed by lemma. The cache is used
+    incrementally: a lemma that is already known is not re-parsed, so
+    adding a new source only costs the new words.
+
+    Everything is held as a polars frame rather than a Python dict -- a
+    3.4M-entry dict of dicts is over a gigabyte of Python objects and gets
+    the build OOM-killed on an 8 GB machine.
     """
-    # The cache is keyed by lemma, not by position in the list. A full join
-    # does not guarantee a stable row order, so an index-keyed cache would
-    # silently attach the right labels to the wrong words after a rebuild.
+    schema = {
+        "lemma": pl.String,
+        "pos": pl.String,
+        "is_function_word": pl.Boolean,
+    }
+
+    known = pl.DataFrame(schema=schema)
     if cache_path is not None and cache_path.exists():
-        cached = pl.read_parquet(cache_path)
-        known = {
-            row["lemma"]: (row["pos"], row["is_function_word"])
-            for row in cached.select("lemma", "pos", "is_function_word").iter_rows(
-                named=True
-            )
-        }
-        if all(lemma in known for lemma in lemmas):
-            return (
-                [known[lemma][0] for lemma in lemmas],
-                [known[lemma][1] for lemma in lemmas],
-            )
+        known = pl.read_parquet(cache_path)
 
-    pos_labels: list[str] = []
-    is_function: list[bool] = []
-    for lemma in lemmas:
-        parsed = morph.parse(lemma)
-        label = None
-        function_tag = False
-        if parsed:
-            best = parsed[0]
-            label = pos_from_tag(best.tag)
-            function_tag = tag_head(best.tag) in FUNCTION_TAGS
-            # A tie in pymorphy's scores means the parse is genuinely
-            # ambiguous; prefer the curated Wiktionary label if we have one.
-            if len(parsed) > 1 and parsed[1].score == best.score:
-                curated = (kaikki_pos or {}).get(lemma)
-                if curated:
-                    label = curated
-        else:
-            label = (kaikki_pos or {}).get(lemma)
+    # Only the lemmas that are not already cached need classifying.
+    requested = pl.DataFrame({"lemma": lemmas}, schema={"lemma": pl.String})
+    todo_frame = requested.join(
+        known.select("lemma"), on="lemma", how="anti"
+    )
+    todo = todo_frame.get_column("lemma").to_list()
 
-        if not label:
-            label = "other"
-        pos_labels.append(label)
-        # A word is a function word if either source says so: pymorphy's
-        # closed-class tag, or a curated label like "preposition"/"conjunction".
-        is_function.append(
-            function_tag or label in FUNCTION_POS_LABELS
-        )
+    if todo:
+        classified = classify_missing(todo, kaikki_pos or {})
+        known = pl.concat([known, classified], how="vertical_relaxed")
+        known = known.unique(subset=["lemma"], keep="first")
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            known.write_parquet(cache_path)
 
-    if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame(
-            {"lemma": lemmas, "pos": pos_labels, "is_function_word": is_function}
-        ).unique(subset=["lemma"], keep="first").write_parquet(cache_path)
-
-    return pos_labels, is_function
-
+    return known.select("lemma", "pos", "is_function_word")
 
 def load_kaikki(path: Path, cache_path: Path | None = None) -> pl.DataFrame:
     """Extract lemma metadata from the Kaikki Wiktionary JSONL extract.
@@ -398,31 +462,52 @@ def lemmatise_surface_counts(
     # punctuation) can be discarded for free.
     filtered = [(w, c) for w, c in pairs if is_russian_word(w)]
 
+    # The cache maps the source word to its lemma, so it survives a change
+    # in the corpus list and only new words need lemmatising.
+    known: dict[str, str] = {}
     if cache_path is not None and cache_path.exists():
         cached = pl.read_parquet(cache_path)
-        # The cache holds the post-filter rows, so compare against that count.
-        if cached.height == len(filtered):
-            return cached["lemma"].to_list(), cached["count"].to_list()
+        known = dict(
+            zip(cached["word"].to_list(), cached["lemma"].to_list())
+        )
 
     lemmas: list[str] = []
     counts: list[int] = []
     for word, count in filtered:
-        lemma = strip_stress(word)
-        parsed = morph.parse(lemma)
-        if parsed:
-            lemma = parsed[0].normal_form
+        lemma = known.get(word)
+        if lemma is None:
+            candidate = strip_stress(word)
+            parsed = morph.parse(candidate)
+            lemma = parsed[0].normal_form if parsed else candidate
+            known[word] = lemma
         lemmas.append(lemma)
         counts.append(count)
 
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame({"lemma": lemmas, "count": counts}).write_parquet(cache_path)
+        pl.DataFrame(
+            {
+                "word": list(known),
+                "lemma": list(known.values()),
+            }
+        ).write_parquet(cache_path)
 
     return lemmas, counts
 
 
+def _log(message: str) -> None:
+    """Print a timestamped progress line.
+
+    The build takes long enough that it is worth showing where the time
+    goes, especially when a session timeout cuts it short.
+    """
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
 def build(force_download: bool = False) -> pl.DataFrame:
+    started = time.time()
     paths = sources.fetch_all(force=force_download)
+    _log(f"sources ready ({time.time() - started:.0f}s)")
 
     pushkin = pl.DataFrame(sources.parse_pushkin(paths["pushkin"])).select(
         "lemma", pl.col("ipm").alias("freq_pushkin"), pl.col("abs_frequency").alias("amount_pushkin")
@@ -433,6 +518,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
 
     wiki_pairs = sources.parse_surface_counts(paths["wikipedia"])
     sub_pairs = sources.parse_surface_counts(paths["opensub"])
+    _log(f"surface counts parsed ({time.time() - started:.0f}s)")
 
     wiki_lemmas, wiki_counts = lemmatise_surface_counts(
         wiki_pairs, morph, DATA_DIR / "cache" / "wikipedia_lemmas.parquet"
@@ -440,6 +526,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
     sub_lemmas, sub_counts = lemmatise_surface_counts(
         sub_pairs, morph, DATA_DIR / "cache" / "opensub_lemmas.parquet"
     )
+    _log(f"surface forms lemmatised ({time.time() - started:.0f}s)")
 
     wikipedia = pl.DataFrame(
         {"lemma": wiki_lemmas, "count": wiki_counts}
@@ -453,7 +540,9 @@ def build(force_download: bool = False) -> pl.DataFrame:
     # Native, unscripted conversational Russian. Only the public preview of
     # each episode is visible (the rest is behind a paid membership), but
     # that is still ~45k words of the most on-register text available.
+    _log("fetching podcast episodes")
     podcast_pairs = sources.parse_rwm_transcripts(sources.fetch_rwm_episodes())
+    _log(f"podcast fetched ({time.time() - started:.0f}s)")
     podcast = (
         pl.DataFrame(
             {
@@ -479,6 +568,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
         morph,
         DATA_DIR / "cache" / "contextual_diversity.parquet",
     )
+    _log(f"contextual diversity ready ({time.time() - started:.0f}s)")
 
     # --- Wiktionary appendix ------------------------------------------------
     wikt_rows = sources.parse_wiktionary(paths["wiktionary"])
@@ -490,6 +580,42 @@ def build(force_download: bool = False) -> pl.DataFrame:
     # --- Kaikki enrichment --------------------------------------------------
     kaikki = load_kaikki(paths["kaikki"], DATA_DIR / "cache" / "kaikki.parquet")
 
+    # The part of speech is classified before the merge. Classifying after
+    # means the merged frame (hundreds of MB) is resident at the same time
+    # as the classification working set, and the build gets OOM-killed on an
+    # 8 GB machine. Doing it first keeps only the small frames alive.
+    # Only lemmas that actually occur in a frequency corpus need classifying.
+    # The union of every source is 3.4M lemmas, but two thirds of them have
+    # no count anywhere -- they come from the Wiktionary and Kaikki lexical
+    # tables, which list every word in the language. Classifying only the
+    # ~1.4M that survive into the table cuts the slowest step of the build
+    # by more than half.
+    lemma_list = (
+        pushkin.select("lemma")
+        .join(wikipedia.select("lemma"), on="lemma", how="full", coalesce=True)
+        .join(opensub.select("lemma"), on="lemma", how="full", coalesce=True)
+        .join(podcast.select("lemma"), on="lemma", how="full", coalesce=True)
+        .join(cd.select("lemma"), on="lemma", how="full", coalesce=True)
+        .select("lemma")
+        .unique()
+        .get_column("lemma")
+        .to_list()
+    )
+    kaikki_pos = {
+        row["lemma"]: KAIKKI_POS.get(row["pos_kaikki"], "other")
+        for row in kaikki.select("lemma", "pos_kaikki").iter_rows(named=True)
+        if row["pos_kaikki"]
+    }
+    _log(f"classifying part of speech for {len(lemma_list):,} lemmas "
+         f"({time.time() - started:.0f}s)")
+    pos_frame = classify_lemmas(
+        lemma_list, morph, kaikki_pos, DATA_DIR / "cache" / "pos.parquet"
+    )
+    _log(f"part of speech done ({time.time() - started:.0f}s)")
+    del lemma_list
+    del kaikki_pos
+
+    _log("merging")
     # --- merge --------------------------------------------------------------
     # `coalesce=True` merges the join key into a single "lemma" column. A
     # full join without it keeps the right-hand key as "lemma_right", and the
@@ -516,6 +642,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
         (pl.col("amount_pushkin").fill_null(0)).alias("amount_pushkin"),
     )
 
+    _log(f"merged ({time.time() - started:.0f}s)")
     weights = load_weights()
     frame = frame.with_columns(
         (
@@ -526,23 +653,10 @@ def build(force_download: bool = False) -> pl.DataFrame:
         ).alias("ipm")
     )
 
-    # Part of speech and function-word flag, from pymorphy. The Wiktionary
-    # appendix is kept alongside as the curated rank/label, but it labels
-    # every preposition and conjunction as "other", so it cannot be used on
-    # its own to tell function words apart.
-    lemma_list = frame["lemma"].to_list()
-    kaikki_pos = {
-        row["lemma"]: KAIKKI_POS.get(row["pos_kaikki"], "other")
-        for row in kaikki.select("lemma", "pos_kaikki").iter_rows(named=True)
-        if row["pos_kaikki"]
-    }
-    pos_labels, is_function = classify_lemmas(
-        lemma_list, morph, kaikki_pos, DATA_DIR / "cache" / "pos.parquet"
-    )
-
-    frame = frame.with_columns(
-        pl.Series("pos", pos_labels),
-        pl.Series("is_function_word", is_function),
+    # Attach the part of speech and function-word flag classified earlier.
+    frame = frame.join(pos_frame, on="lemma", how="left", coalesce=True).with_columns(
+        pl.col("pos").fill_null("other"),
+        pl.col("is_function_word").fill_null(False),
     )
 
     frame = frame.with_columns(
@@ -562,6 +676,9 @@ def build(force_download: bool = False) -> pl.DataFrame:
 
     # The lemma is a tiebreaker so the ranking is deterministic across
     # rebuilds -- without it, rows with equal ipm can swap places.
+    # Rows with no occurrence anywhere are lexical entries pulled in from
+    # Wiktionary, not frequency data. Drop them.
+    frame = frame.filter(pl.col("ipm") > 0)
     frame = frame.filter(pl.col("ipm") >= load_min_ipm())
 
     frame = frame.with_columns(
@@ -603,12 +720,14 @@ def build(force_download: bool = False) -> pl.DataFrame:
     elif ranking == "cd":
         frame = frame.sort(["cd_score", "lemma"], descending=[True, False])
     else:
+        # Both rank columns are "1 = best", so the blended rank is also
+        # "1 = best" and must be sorted ascending.
         frame = frame.with_columns(
             (
                 pl.col("freq_rank").cast(pl.Float64) * (1.0 - cd_weight)
                 + pl.col("cd_rank").cast(pl.Float64) * cd_weight
             ).alias("blend_score")
-        ).sort(["blend_score", "lemma"], descending=[True, False])
+        ).sort(["blend_score", "lemma"], descending=[False, False])
         frame = frame.drop("blend_score")
 
     # `rank` is assigned last so it reflects the final ordering.
@@ -707,9 +826,24 @@ def contextual_diversity(
     current = next(doc_iter, None)
     remaining = current[1] if current else 0
 
+    # Counts are accumulated across all the sentences of one document, then
+    # flushed once when the document ends. Flushing per sentence would
+    # count sentences, not documents, and the "document frequency" would be
+    # off by three orders of magnitude.
+    doc_counts_local: dict[str, int] = {}
+
+    def flush_document() -> None:
+        """Fold the finished document's counts into the global totals."""
+        for lemma, count in doc_counts_local.items():
+            per_doc_total[lemma] = per_doc_total.get(lemma, 0) + 1
+            per_doc_sqrt[lemma] = per_doc_sqrt.get(lemma, 0.0) + count ** 0.5
+        doc_counts_local.clear()
+
     with text_path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             if remaining == 0:
+                # The previous document just ended.
+                flush_document()
                 current = next(doc_iter, None)
                 if current is None:
                     break
@@ -720,17 +854,13 @@ def contextual_diversity(
             if not words:
                 continue
 
-            # Count within the document first, so the square root is applied
-            # to per-document counts rather than to the global total.
-            local: dict[str, int] = {}
             for word in words:
                 lemma = lemma_of(word)
                 if lemma:
-                    local[lemma] = local.get(lemma, 0) + 1
+                    doc_counts_local[lemma] = doc_counts_local.get(lemma, 0) + 1
 
-            for lemma, count in local.items():
-                per_doc_total[lemma] = per_doc_total.get(lemma, 0) + 1
-                per_doc_sqrt[lemma] = per_doc_sqrt.get(lemma, 0.0) + count ** 0.5
+    # Flush the last document.
+    flush_document()
 
     frame = pl.DataFrame(
         {

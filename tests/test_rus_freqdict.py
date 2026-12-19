@@ -316,3 +316,40 @@ def test_contextual_diversity_present():
     # CD rank should be a permutation of the ranks.
     assert frame["cd_rank"].min() >= 1
     assert frame["cd_rank"].max() <= frame.height
+
+
+def test_doc_freq_counts_documents_not_sentences():
+    """doc_freq must be bounded by the number of source documents.
+
+    It counted sentences for a while, which put the value in the millions
+    against only 26,151 documents and made the contextual-diversity ranking
+    meaningless.
+    """
+    if not build.DATA_PATH.exists():
+        pytest.skip("data.parquet not built yet")
+    frame = pl.read_parquet(build.DATA_PATH)
+    total_documents = 26_151
+    assert frame["doc_freq"].max() <= total_documents, frame["doc_freq"].max()
+
+
+def test_rank_one_is_a_common_word():
+    """The top of the ranking must be a real word, not a long-tail entry."""
+    if not build.DATA_PATH.exists():
+        pytest.skip("data.parquet not built yet")
+    frame = pl.read_parquet(build.DATA_PATH)
+    top = frame.head(50).get_column("lemma").to_list()
+    for expected in ["я", "не", "ты", "что", "быть"]:
+        assert expected in top, f"{expected} missing from the top 50: {top[:20]}"
+
+
+def test_frequency_descends_and_rank_is_contiguous():
+    """rank 1 must be the most common word, and ranks must be 1..n."""
+    if not build.DATA_PATH.exists():
+        pytest.skip("data.parquet not built yet")
+    frame = pl.read_parquet(build.DATA_PATH)
+    assert frame["rank"].to_list() == list(range(1, frame.height + 1))
+    # ipm must be non-increasing down the table (allowing ties).
+    ipms = frame["ipm"].to_list()
+    assert all(a >= b - 1e-6 for a, b in zip(ipms, ipms[1:])), (
+        "ipm is not monotonically decreasing"
+    )
