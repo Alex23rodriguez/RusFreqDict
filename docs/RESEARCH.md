@@ -108,3 +108,69 @@ subtitles.
 
 The weights live in `config.toml` so they can be retuned without touching the
 pipeline.
+
+## The Netflix lead, and what it means for Italian
+
+There *is* a Netflix-derived frequency list family:
+`https://huggingface.co/datasets/joshdavham/multilingual-frequency-lists`
+— lemma frequency lists for **it, fr, es, pt, ja**, built from ~1 GB of
+Netflix subtitles scraped per language and parsed with spaCy. AGPL-3.0.
+
+So the "Netflix" memory is real for *those* languages, and it is a different
+corpus from OpenSubtitles: Netflix subtitles are **original-language
+subtitles for Netflix's own catalogue**, not user-translated subtitles of
+Hollywood films. That is a genuinely better register for a learner, because
+"American thoughts translated to Italian" is not how Italians speak.
+
+**There is no Russian in that dataset** (nor in the Spanish/Portuguese one on
+`spanishinput.com`, which is 96% Netflix). It cannot be extended to Russian
+because the underlying Netflix subtitle scrape was not published.
+
+Related and highly relevant: **SubIMDB** (Paetzold & Specia, CC-BY-4.0,
+`https://zenodo.org/records/2552407`) — 38,102 subtitles of *family, comedy and
+children* films and series, 225M words, with per-file IMDb IDs. It is
+English-only, but it is the closest published analogue to "everyday spoken
+language" and its authors show it beats SUBTLEXus on psycholinguistic
+predictors.
+
+### Why the Netflix approach cannot be replicated for Russian
+
+The Netflix corpus is not distributable; the underlying scrape was never
+published. What *is* reachable for Russian:
+
+- OpenSubtitles via OPUS — user-translated subtitles (translationese).
+- The OPUS `raw` release preserves the original OpenSubtitles XML, one file
+  per film, with the **release year** in the path:
+  `OpenSubtitles/raw/ru/<year>/<movieid>/<fileid>.xml`. 55,975 Russian files.
+- Opening credits in the Russian dub often contain the title in CAPS, which
+  is extractable — but matching it to IMDb's `title.akas` (RU) recovers only
+  ~14% of files, because Russian dub titles vary wildly and many films were
+  never given a Russian title in IMDb.
+
+**Conclusion: per-title genre tagging is not achievable for Russian with
+reachable sources.** OpenSubtitles' own API and download pages are bot-walled
+(Anubis challenge), and the per-year metadata dumps are 404.
+
+## What to do instead
+
+Two things that *are* achievable, and that Refold's own frequency dictionary
+also relies on:
+
+1. **Boost the spoken corpus.** Done: subtitles now lead the blend at 0.50.
+
+2. **Contextual diversity (CD).** The standard fix for the subtitle corpus's
+   main flaw. A word appearing in 500 different films is more useful than one
+   appearing 5,000 times in a single film. Adelman, Brown & Quesada (2006)
+   introduced it for SUBTLEX; `spanishinput.com` uses it as its primary
+   ranking criterion and reports that the resulting top-1000 covers ~78% of
+   any given Netflix show.
+
+   CD needs the number of *documents* a word appears in, not just its total
+   count — and OPUS's Moses release makes that computable: the `.ids` file
+   maps every line of the Russian text back to its source document path, so
+   26,151 documents with their release year are recoverable.
+
+   The squaring-root variant (`spanishinput.com`): count occurrences per
+   document, take the square root, then sum across documents. A word
+   appearing 16 times in one film scores 4; a word appearing 4 times in
+   4 films also scores 4; 4 times in 4 films scores 8.

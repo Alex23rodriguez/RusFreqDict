@@ -25,6 +25,8 @@ import re
 import unicodedata
 import urllib.parse
 import urllib.request
+import zipfile
+import shutil
 from pathlib import Path
 
 SOURCES = {
@@ -48,6 +50,12 @@ SOURCES = {
     "kaikki": (
         "https://kaikki.org/dictionary/Russian/words/"
         "kaikki.org-dictionary-Russian-words.jsonl"
+    ),
+    # The OPUS Moses release of OpenSubtitles v2018. Unlike hermitdave's
+    # flat list, the ".ids" companion maps every sentence back to its source
+    # document, which is what makes contextual diversity computable.
+    "opus_moses": (
+        "https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/moses/ru-tr.txt.zip"
     ),
 }
 
@@ -104,6 +112,20 @@ def fetch_all(force: bool = False) -> dict[str, Path]:
     paths["wikipedia"] = download(SOURCES["wikipedia"], out / "wikipedia.txt", force)
     paths["opensub"] = download(SOURCES["opensub"], out / "opensub.txt", force)
     paths["kaikki"] = download(SOURCES["kaikki"], out / "kaikki.jsonl", force)
+
+    # The Moses release is a zip; fetch it and unpack the two files we need.
+    opus_dir = out / "opus"
+    opus_dir.mkdir(parents=True, exist_ok=True)
+    ru_text = opus_dir / "OpenSubtitles.ru-tr.ru"
+    ru_ids = opus_dir / "OpenSubtitles.ru-tr.ids"
+    if force or not (ru_text.exists() and ru_ids.exists()):
+        archive = download(SOURCES["opus_moses"], out / "opus_moses.zip", force)
+        with zipfile.ZipFile(archive) as zf:
+            for member in ("OpenSubtitles.ru-tr.ru", "OpenSubtitles.ru-tr.ids"):
+                with zf.open(member) as src, (opus_dir / member).open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1 << 22)
+    paths["opus_text"] = ru_text
+    paths["opus_ids"] = ru_ids
 
     wikt_path = out / "wiktionary.txt"
     if force or not wikt_path.exists():
@@ -205,3 +227,152 @@ if __name__ == "__main__":  # pragma: no cover - manual helper
     paths = fetch_all(force="--force" in __import__("sys").argv)
     for name, path in paths.items():
         print(f"{name}: {path} ({path.stat().st_size:,} bytes)")
+
+
+def parse_opus_ids(path: Path) -> list[str]:
+    """Read the OPUS Moses ``.ids`` file and return the source document paths.
+
+    Each line is ``ru_doc \t tr_doc \t ru_line \t tr_line``, one line per
+    sentence in the parallel text. The document path is
+    ``ru/<year>/<movieid>/<fileid>.xml.gz`` -- so the release year and the
+    OpenSubtitles movie id are recoverable from it.
+
+    The list is returned with one entry per sentence, in the same order as
+    the corresponding text file, so the two can be zipped.
+    """
+    docs = []
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            parts = line.rstrip("\n").split("\t")
+            if not parts or not parts[0]:
+                continue
+            docs.append(parts[0])
+    return docs
+
+
+def parse_document_index(docs: list[str]) -> list[tuple[str, int]]:
+    """Collapse a per-sentence document list into (document, sentence count).
+
+    Documents appear in runs, so a run-length collapse gives the number of
+    sentences per document without re-reading the text.
+    """
+    counts: list[tuple[str, int]] = []
+    for doc in docs:
+        if counts and counts[-1][0] == doc:
+            counts[-1] = (doc, counts[-1][1] + 1)
+        else:
+            counts.append((doc, 1))
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Russian With Max podcast
+# ---------------------------------------------------------------------------
+#
+# "Russian With Max" (russianwithmax.com) is a Russian-language podcast for
+# learners, with 388 episodes. The WordPress REST API exposes every episode
+# post; the visible transcript is a *preview* of roughly 1,300 Cyrillic
+# characters per episode (the full transcript is behind a paid membership),
+# but even the previews are native, unscripted conversational Russian -- a
+# better register than translated subtitles.
+#
+# The preview is still worth having: 388 episodes x ~1,300 characters is
+# around 230k words of natural spoken Russian.
+
+RWM_API = "https://www.russianwithmax.com/wp-json/wp/v2/posts"
+RWM_EPISODES = "https://www.russianwithmax.com/podcast/number-episodes-{lo}-{hi}/"
+
+# The episode-number archive pages, each of which links to ~60 episodes.
+RWM_RANGES = [
+    ("001", "060"), ("061", "120"), ("121", "180"), ("181", "240"),
+    ("241", "300"), ("301", "360"), ("361", "420"),
+]
+
+HTML_TAG = re.compile(r"<[^>]+>")
+TIMESTAMP = re.compile(r"\[(\d{1,2}:\d{2})\]")
+# Preview text is everything between the first and last timestamp marker.
+MEMBERS_ONLY = re.compile(r"This content is for members only")
+
+
+def fetch_rwm_episodes() -> list[dict]:
+    """Fetch every episode of the podcast via the WordPress REST API.
+
+    Returns a list of dicts with ``id``, ``url``, ``title`` and ``text``.
+    The ``text`` is the publicly visible part of the transcript.
+    """
+    episodes: list[dict] = []
+    page = 1
+    while True:
+        url = f"{RWM_API}?per_page=50&page={page}&_fields=id,link,title,content"
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                batch = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            if error.code == 400:  # past the last page
+                break
+            raise
+        if not batch:
+            break
+
+        for post in batch:
+            html = post.get("content", {}).get("rendered", "")
+            text = clean_rwm_html(html)
+            if not text:
+                continue
+            episodes.append(
+                {
+                    "id": post["id"],
+                    "url": post.get("link", ""),
+                    "title": HTML_TAG.sub("", post.get("title", {}).get("rendered", "")),
+                    "text": text,
+                }
+            )
+        page += 1
+    return episodes
+
+
+def clean_rwm_html(html: str) -> str:
+    """Strip the WordPress post markup down to the visible transcript text.
+
+    Keeps the timestamp markers, drops the paywall notice, and removes the
+    navigation chrome (audio-player markup, tabs, styles) that surrounds the
+    actual transcript.
+    """
+    # Drop style and script blocks wholesale -- they are large and contain no
+    # transcript text.
+    html = re.sub(r"<style[^>]*>.*?</style>", " ", html, flags=re.S | re.I)
+    html = re.sub(r"<script[^>]*>.*?</script>", " ", html, flags=re.S | re.I)
+    # Drop the paywall notice.
+    html = MEMBERS_ONLY.sub(" ", html)
+    # Paragraph and line breaks become spaces.
+    html = re.sub(r"<br\s*/?>", " ", html, flags=re.I)
+    html = re.sub(r"</p>", " ", html, flags=re.I)
+    html = HTML_TAG.sub(" ", html)
+    html = html.replace("&nbsp;", " ").replace("&amp;", "&")
+    html = html.replace("&#8217;", "'").replace("&#8220;", '"').replace("&#8221;", '"')
+    html = html.replace("&#8211;", "-").replace("&#8212;", "-")
+
+    # Keep only the runs between the first and last timestamp marker: that
+    # is the transcript preview, without the trailing site furniture.
+    marks = list(TIMESTAMP.finditer(html))
+    if marks:
+        html = html[marks[0].start() : marks[-1].end()]
+    return " ".join(html.split())
+
+
+def parse_rwm_transcripts(episodes: list[dict]) -> list[tuple[str, int]]:
+    """Return (word, count) pairs across all episode transcripts.
+
+    Timestamps are dropped so they do not become tokens; the text is split
+    on whitespace and punctuation.
+    """
+    counts: dict[str, int] = {}
+    for episode in episodes:
+        text = TIMESTAMP.sub(" ", episode["text"])
+        for token in re.split(r"[^\wЀ-ӿ'-]+", text, flags=re.UNICODE):
+            token = token.strip("'-")
+            if not token:
+                continue
+            counts[token] = counts.get(token, 0) + 1
+    return list(counts.items())

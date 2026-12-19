@@ -195,8 +195,9 @@ def test_built_parquet_schema():
     frame = pl.read_parquet(build.DATA_PATH)
     expected = {
         "lemma", "pos", "freq", "ipm", "log", "rank", "amount",
-        "freq_pushkin", "freq_wikipedia", "freq_opensub",
+        "freq_pushkin", "freq_wikipedia", "freq_opensub", "freq_podcast",
         "amount_pushkin",
+        "doc_freq", "cd_score", "cd_rank",
         "rank_wiktionary", "pos_wiktionary",
         "gloss_en", "ipa", "audio",
         "syllables", "length", "is_function_word",
@@ -261,16 +262,16 @@ def test_function_words_are_flagged():
 def test_weights_load_from_config():
     """The corpus weights come from config.toml, not hardcoded."""
     weights = build.load_weights()
-    assert set(weights) == {"pushkin", "wikipedia", "opensub"}
+    assert set(weights) == {"pushkin", "wikipedia", "opensub", "podcast"}
     assert all(v >= 0 for v in weights.values())
     assert abs(sum(weights.values()) - 1.0) < 1e-9
-    # Subtitles lead: this project targets conversational Russian.
+    # Spoken sources lead: this project targets conversational Russian.
     assert weights["opensub"] > weights["wikipedia"] > weights["pushkin"]
 
 
 def test_weights_fall_back_when_config_missing(tmp_path):
     weights = build.load_weights(tmp_path / "nope.toml")
-    assert set(weights) == {"pushkin", "wikipedia", "opensub"}
+    assert set(weights) == {"pushkin", "wikipedia", "opensub", "podcast"}
     assert abs(sum(weights.values()) - 1.0) < 1e-9
 
 
@@ -279,3 +280,39 @@ def test_weights_reject_incomplete_config(tmp_path):
     bad.write_text("[weights]\npushkin = 1.0\n", encoding="utf-8")
     with pytest.raises(ValueError):
         build.load_weights(bad)
+
+def test_ranking_config():
+    """The ranking mode is configurable and validated."""
+    ranking, cd_weight = build.load_ranking()
+    assert ranking in ("frequency", "cd", "blend")
+    assert 0.0 <= cd_weight <= 1.0
+
+
+def test_ranking_rejects_bad_mode(tmp_path):
+    bad = tmp_path / "config.toml"
+    bad.write_text('ranking = "nonsense"\n', encoding="utf-8")
+    with pytest.raises(ValueError):
+        build.load_ranking(bad)
+
+
+def test_ranking_rejects_bad_cd_weight(tmp_path):
+    bad = tmp_path / "config.toml"
+    bad.write_text('ranking = "blend"\ncd_weight = 5.0\n', encoding="utf-8")
+    with pytest.raises(ValueError):
+        build.load_ranking(bad)
+
+
+def test_contextual_diversity_present():
+    """The CD columns must be populated and broadly sensible."""
+    if not build.DATA_PATH.exists():
+        pytest.skip("data.parquet not built yet")
+    frame = pl.read_parquet(build.DATA_PATH)
+    assert "doc_freq" in frame.columns
+    assert "cd_score" in frame.columns
+    # Common words should appear in many documents.
+    row = frame.filter(pl.col("lemma") == "вода").select("doc_freq").to_dicts()
+    assert row, "вода should be in the table"
+    assert row[0]["doc_freq"] > 100, row
+    # CD rank should be a permutation of the ranks.
+    assert frame["cd_rank"].min() >= 1
+    assert frame["cd_rank"].max() <= frame.height

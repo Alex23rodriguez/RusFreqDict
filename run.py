@@ -173,6 +173,32 @@ def search(
     return JSONResponse(_records(result))
 
 
+@app.get("/api/cd")
+def get_cd(
+    limit: int = Query(50, ge=1, le=1000),
+    min_docs: int = Query(
+        0, ge=0, description="Only words appearing in at least this many films"
+    ),
+    include_function_words: bool = Query(False),
+) -> JSONResponse:
+    """Return words ranked by contextual diversity.
+
+    Contextual diversity is the number of distinct films a word appears in
+    (weighted by a square root so that repeated use inside one film counts
+    for less). It answers "how widely is this word used?" rather than "how
+    often?", which is the better signal for a learner: a word spread across
+    500 films is far more useful than one shouted 5,000 times in one.
+    """
+    frame = get_data()
+    if not include_function_words:
+        frame = frame.filter(~pl.col("is_function_word"))
+    frame = frame.filter(pl.col("doc_freq") >= min_docs)
+    result = frame.sort(["cd_score", "lemma"], descending=[True, False]).head(limit).select(
+        "lemma", "pos", "freq", "ipm", "rank", "cd_rank", "doc_freq", "cd_score", "gloss_en"
+    )
+    return JSONResponse(_records(result))
+
+
 @app.get("/api/deck")
 def get_deck(
     limit: int = Query(100, ge=1, le=5000),

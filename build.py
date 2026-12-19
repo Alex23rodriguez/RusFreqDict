@@ -62,7 +62,12 @@ def load_weights(config_path: Path | None = None) -> dict[str, float]:
     """
     path = config_path or CONFIG_PATH
     if not path.exists():
-        return {"pushkin": 0.15, "wikipedia": 0.35, "opensub": 0.50}
+        return {
+            "pushkin": 0.10,
+            "wikipedia": 0.25,
+            "opensub": 0.50,
+            "podcast": 0.15,
+        }
 
     try:
         import tomllib
@@ -73,7 +78,7 @@ def load_weights(config_path: Path | None = None) -> dict[str, float]:
         config = tomllib.load(handle)
 
     weights = dict(config.get("weights", {}))
-    required = ("pushkin", "wikipedia", "opensub")
+    required = ("pushkin", "wikipedia", "opensub", "podcast")
     if not all(k in weights for k in required):
         raise ValueError(
             f"{path} must define weights for: {', '.join(required)}"
@@ -81,19 +86,40 @@ def load_weights(config_path: Path | None = None) -> dict[str, float]:
     return {k: float(weights[k]) for k in required}
 
 
-def load_min_ipm(config_path: Path | None = None) -> float:
-    """Minimum items-per-million for a word to enter the table."""
+def _read_config(config_path: Path | None = None) -> dict:
+    """Load config.toml, or return an empty dict when it is absent."""
     path = config_path or CONFIG_PATH
     if not path.exists():
-        return 0.0
+        return {}
     try:
         import tomllib
-    except ModuleNotFoundError:  # pragma: no cover
+    except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
         import tomli as tomllib
 
     with path.open("rb") as handle:
-        config = tomllib.load(handle)
-    return float(config.get("min_ipm", 0.0))
+        return tomllib.load(handle)
+
+
+def load_min_ipm(config_path: Path | None = None) -> float:
+    """Minimum items-per-million for a word to enter the table."""
+    return float(_read_config(config_path).get("min_ipm", 0.0))
+
+
+def load_ranking(config_path: Path | None = None) -> tuple[str, float]:
+    """Return (ranking mode, contextual-diversity weight).
+
+    Modes are "frequency", "cd" and "blend"; see config.toml.
+    """
+    config = _read_config(config_path)
+    ranking = str(config.get("ranking", "blend"))
+    if ranking not in ("frequency", "cd", "blend"):
+        raise ValueError(
+            f"ranking must be one of frequency|cd|blend, got {ranking!r}"
+        )
+    cd_weight = float(config.get("cd_weight", 0.5))
+    if not 0.0 <= cd_weight <= 1.0:
+        raise ValueError(f"cd_weight must be between 0 and 1, got {cd_weight}")
+    return ranking, cd_weight
 
 STRESS_MARK = re.compile(r"́|̀|ͯ")
 VOWELS = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
@@ -423,6 +449,37 @@ def build(force_download: bool = False) -> pl.DataFrame:
         "lemma"
     ).agg(pl.col("count").sum().alias("freq_opensub"))
 
+    # --- Russian With Max podcast --------------------------------------------
+    # Native, unscripted conversational Russian. Only the public preview of
+    # each episode is visible (the rest is behind a paid membership), but
+    # that is still ~45k words of the most on-register text available.
+    podcast_pairs = sources.parse_rwm_transcripts(sources.fetch_rwm_episodes())
+    podcast = (
+        pl.DataFrame(
+            {
+                "lemma": [
+                    strip_stress(w) if is_russian_word(w) else w
+                    for w, _ in podcast_pairs
+                ],
+                "count": [c for _, c in podcast_pairs],
+            }
+        )
+        .filter(pl.col("lemma").str.contains(r"[а-яёА-ЯЁ]"))
+        .group_by("lemma")
+        .agg(pl.col("count").sum().alias("freq_podcast"))
+    )
+
+    # --- contextual diversity (per-document frequency) -----------------------
+    # The subtitle corpus is the only spoken-dialogue source, and its main
+    # flaw is that one loud character can dominate a title's word counts.
+    # Contextual diversity (documents a word appears in) fixes that.
+    cd = contextual_diversity(
+        paths["opus_text"],
+        paths["opus_ids"],
+        morph,
+        DATA_DIR / "cache" / "contextual_diversity.parquet",
+    )
+
     # --- Wiktionary appendix ------------------------------------------------
     wikt_rows = sources.parse_wiktionary(paths["wiktionary"])
     wiktionary = pl.DataFrame(wikt_rows).group_by("lemma").agg(
@@ -440,6 +497,8 @@ def build(force_download: bool = False) -> pl.DataFrame:
     frame = (
         pushkin.join(wikipedia, on="lemma", how="full", coalesce=True)
         .join(opensub, on="lemma", how="full", coalesce=True)
+        .join(podcast, on="lemma", how="full", coalesce=True)
+        .join(cd, on="lemma", how="full", coalesce=True)
         .join(wiktionary, on="lemma", how="full", coalesce=True)
         .join(kaikki, on="lemma", how="full", coalesce=True)
     )
@@ -447,11 +506,13 @@ def build(force_download: bool = False) -> pl.DataFrame:
     total_pushkin = pushkin["freq_pushkin"].sum() or 1
     total_wiki = wikipedia["freq_wikipedia"].sum() or 1
     total_sub = opensub["freq_opensub"].sum() or 1
+    total_podcast = podcast["freq_podcast"].sum() or 1
 
     frame = frame.with_columns(
         (pl.col("freq_pushkin").fill_null(0) / total_pushkin * 1_000_000).alias("ipm_pushkin"),
         (pl.col("freq_wikipedia").fill_null(0) / total_wiki * 1_000_000).alias("ipm_wikipedia"),
         (pl.col("freq_opensub").fill_null(0) / total_sub * 1_000_000).alias("ipm_opensub"),
+        (pl.col("freq_podcast").fill_null(0) / total_podcast * 1_000_000).alias("ipm_podcast"),
         (pl.col("amount_pushkin").fill_null(0)).alias("amount_pushkin"),
     )
 
@@ -461,6 +522,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
             pl.col("ipm_pushkin") * weights["pushkin"]
             + pl.col("ipm_wikipedia") * weights["wikipedia"]
             + pl.col("ipm_opensub") * weights["opensub"]
+            + pl.col("ipm_podcast") * weights["podcast"]
         ).alias("ipm")
     )
 
@@ -500,9 +562,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
 
     # The lemma is a tiebreaker so the ranking is deterministic across
     # rebuilds -- without it, rows with equal ipm can swap places.
-    frame = frame.filter(pl.col("ipm") >= load_min_ipm()).sort(
-        ["ipm", "lemma"], descending=[True, False]
-    )
+    frame = frame.filter(pl.col("ipm") >= load_min_ipm())
 
     frame = frame.with_columns(
         pl.col("ipm").log10().round(3).alias("log"),
@@ -514,6 +574,44 @@ def build(force_download: bool = False) -> pl.DataFrame:
         ).alias("syllables")
     )
 
+    frame = frame.with_columns(
+        pl.col("doc_freq").fill_null(0).cast(pl.Int64).alias("doc_freq"),
+        pl.col("cd_score").fill_null(0.0).alias("cd_score"),
+    )
+
+    # The two candidate orderings. `ipm` is the blended frequency;
+    # `cd_score` rewards a word for being spread across many films rather
+    # than repeated inside one.
+    frame = frame.with_columns(
+        pl.col("cd_score")
+        .rank(method="ordinal", descending=True)
+        .cast(pl.Int64)
+        .alias("cd_rank")
+    )
+    frame = frame.with_columns(
+        pl.col("ipm")
+        .rank(method="ordinal", descending=True)
+        .cast(pl.Int64)
+        .alias("freq_rank")
+    )
+
+    # Final ordering. "frequency" is the plain blended frequency; "cd"
+    # ranks purely by spread across films; "blend" averages the two ranks.
+    ranking, cd_weight = load_ranking()
+    if ranking == "frequency":
+        frame = frame.sort(["ipm", "lemma"], descending=[True, False])
+    elif ranking == "cd":
+        frame = frame.sort(["cd_score", "lemma"], descending=[True, False])
+    else:
+        frame = frame.with_columns(
+            (
+                pl.col("freq_rank").cast(pl.Float64) * (1.0 - cd_weight)
+                + pl.col("cd_rank").cast(pl.Float64) * cd_weight
+            ).alias("blend_score")
+        ).sort(["blend_score", "lemma"], descending=[True, False])
+        frame = frame.drop("blend_score")
+
+    # `rank` is assigned last so it reflects the final ordering.
     frame = frame.with_row_index("rank", offset=1).with_columns(
         pl.col("rank").cast(pl.Int64)
     )
@@ -524,8 +622,9 @@ def build(force_download: bool = False) -> pl.DataFrame:
 
     ordered = [
         "lemma", "pos", "freq", "ipm", "log", "rank", "amount",
-        "freq_pushkin", "freq_wikipedia", "freq_opensub",
+        "freq_pushkin", "freq_wikipedia", "freq_opensub", "freq_podcast",
         "amount_pushkin",
+        "doc_freq", "cd_score", "cd_rank",
         "rank_wiktionary", "pos_wiktionary",
         "gloss_en", "ipa", "audio",
         "syllables", "length", "is_function_word",
@@ -546,6 +645,84 @@ def main() -> None:
     print(f"wrote {DATA_PATH} ({DATA_PATH.stat().st_size:,} bytes)")
     print(f"rows: {frame.height:,}")
     print(frame.head(15))
+
+
+def contextual_diversity(
+    text_path: Path,
+    ids_path: Path,
+    morph: MorphAnalyzer,
+    cache_path: Path | None = None,
+) -> pl.DataFrame:
+    """Compute per-lemma document frequency from the OPUS Moses release.
+
+    Contextual diversity (Adelman, Brown & Quesada 2006) is the number of
+    *distinct documents* a word appears in. It corrects the main flaw of
+    subtitle frequency lists: a character name shouted 5,000 times in one
+    film should not outrank a word used across 500 different ones.
+
+    The ``.ids`` companion to the Moses text file maps every sentence back to
+    its source document path, so the document boundaries survive even though
+    the text file itself is one long list of lines.
+
+    Returns a frame with ``lemma``, ``doc_freq`` (documents containing the
+    word) and ``cd_score`` (the square-root-weighted score used by
+    spanishinput.com: occurrences within a document are counted, square
+    rooted, then summed across documents).
+    """
+    if cache_path is not None and cache_path.exists():
+        return pl.read_parquet(cache_path)
+
+    docs = sources.parse_opus_ids(ids_path)
+    doc_counts = sources.parse_document_index(docs)
+
+    # Word counts per document, and the sqrt-weighted score.
+    per_doc_total: dict[str, int] = {}
+    per_doc_sqrt: dict[str, float] = {}
+
+    with text_path.open(encoding="utf-8", errors="replace") as handle:
+        doc_i = 0
+        remaining = doc_counts[0][1] if doc_counts else 0
+        for line in handle:
+            if remaining == 0:
+                doc_i += 1
+                if doc_i >= len(doc_counts):
+                    break
+                remaining = doc_counts[doc_i][1]
+            remaining -= 1
+
+            words = line.split()
+            if not words:
+                continue
+
+            # Count within the document first, so the square root is applied
+            # to per-document counts rather than to the global total.
+            local: dict[str, int] = {}
+            for word in words:
+                if not is_russian_word(word):
+                    continue
+                lemma = strip_stress(word)
+                parsed = morph.parse(lemma)
+                if parsed:
+                    lemma = parsed[0].normal_form
+                local[lemma] = local.get(lemma, 0) + 1
+
+            for lemma, count in local.items():
+                per_doc_total[lemma] = per_doc_total.get(lemma, 0) + 1
+                per_doc_sqrt[lemma] = per_doc_sqrt.get(lemma, 0.0) + count ** 0.5
+
+    frame = pl.DataFrame(
+        {
+            "lemma": list(per_doc_total),
+            "doc_freq": list(per_doc_total.values()),
+            "cd_score": list(per_doc_sqrt.values()),
+        }
+    ).sort("lemma")
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        frame.write_parquet(cache_path)
+    return frame
+
 
 
 if __name__ == "__main__":

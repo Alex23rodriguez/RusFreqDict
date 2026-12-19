@@ -13,10 +13,29 @@
 # See docs/RESEARCH.md for the reasoning and for the Refold comparison.
 
 [weights]
-pushkin = 0.15
-wikipedia = 0.35
+pushkin = 0.10
+wikipedia = 0.25
 opensub = 0.50
+podcast = 0.15
 
 # Minimum items-per-million for a word to enter the table at all. Keeps
 # one-off tokens out of the ranking.
 min_ipm = 0.0
+
+# How the final ranking is produced.
+#
+# "frequency" -- rank purely by blended per-million frequency.
+#
+# "cd" -- rank by contextual diversity: how many *distinct films* a word
+#   appears in, with a square-root weight for occurrences within a film
+#   (Adelman, Brown & Quesada 2006; spanishinput.com). This is the better
+#   signal for a learner, because a word spread across 500 films is far more
+#   useful than one shouted 5,000 times in a single film.
+#
+# "blend" -- average of the two ranks. Keeps raw frequency as a tiebreaker
+#   while rewarding spread.
+ranking = "blend"
+
+# How much of the final ranking comes from contextual diversity when
+# ranking = "blend". 0.0 = pure frequency, 1.0 = pure contextual diversity.
+cd_weight = 0.5
