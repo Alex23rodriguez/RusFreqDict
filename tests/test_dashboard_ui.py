@@ -72,7 +72,7 @@ def test_dataframe_has_the_expected_columns(app: AppTest):
     # The first dataframe is the explorer's.
     frame = app.dataframe[0].value
     for column in ["lemma", "pos", "rank", "ipm", "doc_freq", "syllables",
-                   "gloss_en", "is_cognate", "in_anki"]:
+                   "gloss_en", "cognate", "in_anki"]:
         assert column in frame.columns, f"missing column: {column}"
 
 
@@ -111,9 +111,9 @@ def test_cognate_filter_narrows_the_result():
     assert "20,000 words match" not in text
     frame = at.dataframe[0].value
     assert frame.shape[0] > 0
-    # The explorer shows a single "Cognate" checkbox; with English
-    # selected every row must have that flag set.
-    assert frame["is_cognate"].all()
+    # The cognate column names the languages; with English selected every
+    # row must list "en".
+    assert all("en" in str(value) for value in frame["cognate"])
 
 
 def test_pos_filter_narrows_the_result():

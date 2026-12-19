@@ -26,7 +26,6 @@ from dashboard import data, queries  # noqa: E402
 
 st.set_page_config(
     page_title="Russian Frequency Dictionary",
-    page_icon="🇷🇺",
     layout="wide",
 )
 
@@ -200,10 +199,14 @@ def tab_explorer() -> None:
         f"(of {data.BROWSE_SIZE:,} in the browse slice)"
     )
 
+    # The cognate column names the languages rather than showing five
+    # separate checkboxes, so it stays readable in the table.
+    frame = queries.cognate_label(frame)
+
     st.dataframe(
         frame.select(
             "lemma", "pos", "rank", "ipm", "doc_freq", "syllables",
-            "gloss_en", "is_cognate", "in_anki",
+            "gloss_en", "cognate", "in_anki",
         ),
         width="stretch",
         height=520,
@@ -215,7 +218,11 @@ def tab_explorer() -> None:
             "doc_freq": st.column_config.NumberColumn("Films", format="%d"),
             "syllables": st.column_config.NumberColumn("Syll", format="%d"),
             "gloss_en": st.column_config.TextColumn("Gloss"),
-            "is_cognate": st.column_config.CheckboxColumn("Cognate"),
+            "cognate": st.column_config.TextColumn(
+                "Cognate", width="small",
+                help="Languages this word has a cognate in: "
+                     "en, es, fr, de, it.",
+            ),
             "in_anki": st.column_config.CheckboxColumn("In Anki"),
         },
     )
@@ -521,7 +528,7 @@ def tab_weights() -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    st.title("🇷🇺 Russian Frequency Dictionary")
+    st.title("Russian Frequency Dictionary")
 
     try:
         get_table()

@@ -195,3 +195,29 @@ def rerank(
         ).sort("blend")
 
     return out.with_row_index("new_rank", offset=1)
+
+def cognate_label(frame: pl.DataFrame) -> pl.DataFrame:
+    """Add a compact "en de" style column naming the cognate languages.
+
+    Five separate boolean columns would not fit in the explorer table, but
+    the user asked for cognates in five specific languages, so the table
+    shows which of them apply to each word.
+    """
+    parts = []
+    for lang in COGNATE_LANGS:
+        parts.append(
+            pl.when(pl.col(f"cognate_{lang}"))
+            .then(pl.lit(lang))
+            .otherwise(pl.lit(""))
+            .alias(f"_cog_{lang}")
+        )
+    frame = frame.with_columns(parts)
+    # The languages are joined with a space, but a word that is a cognate
+    # in only one language would pick up the empty placeholders' spaces
+    # too -- so the result is normalised to single spaces.
+    label = pl.concat_str(
+        [pl.col(f"_cog_{lang}") for lang in COGNATE_LANGS], separator=" "
+    ).alias("cognate")
+    return frame.with_columns(
+        label.str.replace_all(r"\s+", " ").str.strip_chars().alias("cognate")
+    ).drop([f"_cog_{lang}" for lang in COGNATE_LANGS])

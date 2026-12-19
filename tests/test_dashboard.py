@@ -545,3 +545,20 @@ def test_rerank_weights_rates_not_raw_counts():
         cd_weight=0.5,
     )
     assert out.get_column("lemma").to_list()[0] == "d"
+
+def test_cognate_label_names_the_languages():
+    frame = pl.DataFrame(
+        {
+            "lemma": ["вода", "дом", "окно"],
+            "cognate_en": [True, False, True],
+            "cognate_es": [False, False, True],
+            "cognate_fr": [False, False, False],
+            "cognate_de": [True, False, False],
+            "cognate_it": [False, False, False],
+        }
+    )
+    out = queries.cognate_label(frame)
+    labels = dict(zip(out["lemma"].to_list(), out["cognate"].to_list()))
+    assert labels["вода"] == "en de"
+    assert labels["дом"] == ""
+    assert labels["окно"] == "en es"
