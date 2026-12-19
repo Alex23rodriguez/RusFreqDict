@@ -1,0 +1,204 @@
+"""FastAPI app for looking up Russian words by frequency.
+
+Mirrors the Basque EusFreqDict API so the two projects stay interchangeable:
+
+    GET /api/freq?words=вода дом        -> per-word frequency records
+    GET /api/top?limit=50                -> the most common lemmas
+    GET /api/search?q=дом                -> lemmas containing a substring
+    GET /                                -> a small HTML lookup page
+
+The parquet file is loaded once at startup; every query is a polars scan
+against the in-memory table.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+import polars as pl
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, JSONResponse
+from pymorphy3 import MorphAnalyzer
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DATA_PATH = PROJECT_DIR / "assets" / "data.parquet"
+TEMPLATES_DIR = PROJECT_DIR / "templates"
+
+app = FastAPI(
+    title="Russian Frequency Dictionary",
+    description="Look up how common Russian words are, to prioritise what to study.",
+)
+
+data: pl.DataFrame | None = None
+_morph: MorphAnalyzer | None = None
+
+
+@lru_cache(maxsize=1)
+def get_morph() -> MorphAnalyzer:
+    """The pymorphy analyzer, created once and reused.
+
+    Building it loads the OpenCorpora dictionary, which takes a second, so
+    it is cached rather than constructed per request.
+    """
+    global _morph
+    if _morph is None:
+        _morph = MorphAnalyzer()
+    return _morph
+
+
+def normalise(word: str) -> str:
+    """Reduce a word to the dictionary form used as the join key.
+
+    So that ``делаю``, ``делал`` and ``делать`` all resolve to the single
+    ``делать`` entry, and an already-dictionary word is returned unchanged.
+    """
+    word = word.strip().lower()
+    if not word:
+        return word
+    parsed = get_morph().parse(word)
+    if parsed:
+        return parsed[0].normal_form
+    return word
+
+
+def get_data() -> pl.DataFrame:
+    """Return the loaded table, loading it on first use.
+
+    Resolved through a function rather than at import time so tests can point
+    it at a different file.
+    """
+    global data
+    if data is None:
+        if not DATA_PATH.exists():
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "data.parquet not found. Build it first: uv run python build.py"
+                ),
+            )
+        data = pl.read_parquet(DATA_PATH)
+    return data
+
+
+def _records(frame: pl.DataFrame) -> list[dict]:
+    """Convert a frame to JSON-safe dicts (no NaN, no polars scalars)."""
+    out = []
+    for row in frame.iter_rows(named=True):
+        clean = {}
+        for key, value in row.items():
+            if value is None:
+                clean[key] = None
+            elif isinstance(value, float):
+                clean[key] = None if math_isnan(value) else value
+            else:
+                clean[key] = value
+        out.append(clean)
+    return out
+
+
+def math_isnan(value: float) -> bool:
+    return value != value
+
+
+@app.get("/api/freq")
+def get_freq(
+    words: str = Query(..., description="Space-separated words"),
+) -> JSONResponse:
+    """Look up the frequency of one or more words.
+
+    Inflected forms are accepted: ``делаю`` resolves to the ``делать``
+    entry, because the table is keyed on dictionary forms.
+    """
+    frame = get_data()
+    wanted = [normalise(w) for w in words.split() if w.strip()]
+    if not wanted:
+        return JSONResponse([])
+
+    result = (
+        frame.filter(pl.col("lemma").is_in(wanted))
+        .select(
+            "lemma",
+            "pos",
+            "freq",
+            "ipm",
+            "rank",
+            "gloss_en",
+            "ipa",
+            "syllables",
+            "is_function_word",
+        )
+        .sort("rank")
+    )
+    return JSONResponse(_records(result))
+
+
+@app.get("/api/top")
+def get_top(
+    limit: int = Query(50, ge=1, le=1000, description="How many words to return"),
+    pos: str | None = Query(None, description="Filter by part of speech"),
+) -> JSONResponse:
+    """Return the most common words, optionally filtered by part of speech."""
+    frame = get_data()
+    if pos:
+        frame = frame.filter(pl.col("pos") == pos.lower())
+    result = frame.head(limit).select(
+        "lemma", "pos", "freq", "ipm", "rank", "gloss_en", "syllables"
+    )
+    return JSONResponse(_records(result))
+
+
+@app.get("/api/search")
+def search(
+    q: str = Query(..., min_length=1, description="Substring to search for"),
+    limit: int = Query(50, ge=1, le=1000),
+) -> JSONResponse:
+    """Find lemmas containing a substring.
+
+    The needle is matched against the dictionary form, so an inflected
+    query still finds the right entry.
+    """
+    frame = get_data()
+    needle = normalise(q)
+    if not needle:
+        return JSONResponse([])
+    result = (
+        frame.filter(pl.col("lemma").str.contains(needle, literal=True))
+        .head(limit)
+        .select(
+            "lemma", "pos", "freq", "ipm", "rank", "gloss_en", "syllables"
+        )
+        .sort("rank")
+    )
+    return JSONResponse(_records(result))
+
+
+@app.get("/api/deck")
+def get_deck(
+    limit: int = Query(100, ge=1, le=5000),
+    skip: int = Query(0, ge=0),
+    include_function_words: bool = Query(
+        False, description="Also include prepositions/conjunctions"
+    ),
+) -> JSONResponse:
+    """Return a study-ordered list of words.
+
+    Ordered by blended frequency, which is exactly the "what should I learn
+    next" ordering: the most useful words come first.
+    """
+    frame = get_data()
+    if not include_function_words:
+        frame = frame.filter(~pl.col("is_function_word"))
+    result = frame.slice(skip, limit).select(
+        "lemma", "pos", "freq", "ipm", "rank", "gloss_en", "syllables"
+    )
+    return JSONResponse(_records(result))
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    """Serve the lookup page."""
+    page = TEMPLATES_DIR / "index.html"
+    if not page.exists():
+        return HTMLResponse("<h1>Template not found</h1>", status_code=500)
+    return HTMLResponse(page.read_text(encoding="utf-8"))

@@ -1,0 +1,16 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Raw source downloads (re-fetchable via `uv run build.py`)
+data/raw/
+
+# Intermediate build caches (re-created by `uv run build.py`)
+data/cache/

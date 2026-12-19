@@ -1,0 +1,507 @@
+"""Build the merged Russian frequency table.
+
+Pipeline
+--------
+1. Load every source into a single lemma-keyed frame.
+2. Lemmatise the surface-form corpora (Wikipedia / OpenSubtitles) with
+   pymorphy3 so inflected forms roll up onto one dictionary form.
+3. Enrich with Wiktionary: part of speech, English glosses, IPA, audio.
+4. Score: a blended frequency across corpora, so no single corpus dominates.
+5. Write ``assets/data.parquet``.
+
+The output schema mirrors the Basque EusFreqDict project so the two are
+interchangeable:
+
+    lemma            the dictionary form (normalised, no stress marks)
+    pos              part of speech (noun/verb/adjective/adverb/...)
+    freq             blended frequency score (0..1, higher = more common)
+    ipm              items per million, blended across corpora
+    log              log10 of ipm
+    rank             position in the blended ranking (1 = most common)
+    amount           raw occurrence count, summed across corpora
+    freq_pushkin     ipm from the DetCorpus children's corpus
+    freq_wikipedia   count from Russian Wikipedia
+    freq_opensub     count from OpenSubtitles
+    rank_wiktionary  rank in the Wiktionary top-5000 appendix
+    pos_wiktionary   part of speech from that appendix
+    gloss_en         English gloss from Wiktionary
+    ipa              pronunciation
+    audio            Wikimedia Commons audio file name
+    syllables        vowel count
+    length           character count
+    is_function_word True for prepositions/conjunctions/particles
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from pathlib import Path
+
+import polars as pl
+from pymorphy3 import MorphAnalyzer
+
+import sources
+from sources import is_russian_word
+
+PROJECT_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = PROJECT_DIR / "assets"
+DATA_DIR = PROJECT_DIR / "data"
+DATA_PATH = ASSETS_DIR / "data.parquet"
+
+# Frequency weights. Wikipedia is the most reliable general-purpose corpus for
+# "which words would a reader of the language actually meet", so it leads.
+WEIGHTS = {
+    "pushkin": 0.25,
+    "wikipedia": 0.55,
+    "opensub": 0.20,
+}
+
+STRESS_MARK = re.compile(r"́|̀|ͯ")
+VOWELS = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
+
+
+def strip_stress(word: str) -> str:
+    """Remove the combining acute/grave accents Russian Wiktionary adds."""
+    return STRESS_MARK.sub("", word).strip()
+
+
+def count_syllables(word: str) -> int:
+    """Vowel count -- Russian is almost perfectly syllabic on vowels."""
+    return sum(1 for ch in word if ch in VOWELS)
+
+
+# pymorphy3 OpenCorpora tags -> our normalised part-of-speech labels.
+TAG_POS = {
+    "NOUN": "noun",
+    "ADJF": "adjective",
+    "ADJS": "adjective",
+    "ADVB": "adverb",
+    "NUMR": "numeral",
+    "PRON": "pronoun",
+    "PREP": "preposition",
+    "CONJ": "conjunction",
+    "PART": "particle",
+    "PRCL": "particle",
+    "INTJ": "interjection",
+    "VERB": "verb",
+    "INFN": "verb",
+    "PRED": "predicate",
+    "NPRO": "pronoun",
+}
+
+# Tags that mark a word as a function word: closed-class, grammatical, and
+# worth learning only once you have the rest of the language working.
+FUNCTION_TAGS = {"PREP", "CONJ", "PART", "PRCL"}
+
+# The same thing expressed as a normalised part-of-speech label.
+FUNCTION_POS_LABELS = {"preposition", "conjunction", "particle"}
+
+# Kaikki uses abbreviated part-of-speech names; normalise them onto the same
+# vocabulary as the pymorphy labels so the two sources can be mixed freely.
+KAIKKI_POS = {
+    "noun": "noun",
+    "verb": "verb",
+    "adj": "adjective",
+    "adjective": "adjective",
+    "adv": "adverb",
+    "adverb": "adverb",
+    "num": "numeral",
+    "numeral": "numeral",
+    "pron": "pronoun",
+    "pronoun": "pronoun",
+    "name": "proper_noun",
+    "proper_noun": "proper_noun",
+    "intj": "interjection",
+    "interjection": "interjection",
+    "prep": "preposition",
+    "preposition": "preposition",
+    "conj": "conjunction",
+    "conjunction": "conjunction",
+    "particle": "particle",
+    "det": "determiner",
+    "determiner": "determiner",
+    "postp": "postposition",
+    "prefix": "prefix",
+    "suffix": "suffix",
+    "infix": "infix",
+    "circumfix": "circumfix",
+    "interfix": "interfix",
+    "combining_form": "combining_form",
+    "character": "character",
+    "romanization": "romanization",
+    "symbol": "symbol",
+    "phrase": "phrase",
+    "prep_phrase": "phrase",
+    "proverb": "proverb",
+    "punct": "punctuation",
+    "article": "article",
+    "pred": "predicate",
+    "unknown": "other",
+}
+
+
+def tag_head(tag) -> str:
+    """Return the head (grammatical category) of a pymorphy3 tag.
+
+    pymorphy tags mix separators -- ``VERB,impf,tran`` but also
+    ``ADJF femn,sing,gent`` -- so both commas and spaces are treated as
+    delimiters. The tag itself is an ``OpencorporaTag`` object, not a
+    string, so it is stringified first.
+    """
+    return str(tag).replace(",", " ").split()[0] if str(tag).strip() else ""
+
+
+def pos_from_tag(tag) -> str:
+    """Map a pymorphy3 tag onto our normalised part-of-speech label."""
+    return TAG_POS.get(tag_head(tag), "other")
+
+
+def classify_lemmas(
+    lemmas: list[str],
+    morph: MorphAnalyzer,
+    kaikki_pos: dict[str, str] | None = None,
+    cache_path: Path | None = None,
+) -> tuple[list[str], list[bool]]:
+    """Return (part of speech, is function word) for each lemma.
+
+    pymorphy is the primary source because the Wiktionary appendix labels
+    every preposition, conjunction and particle as "other" -- it has no
+    column for them -- while pymorphy knows they are closed-class function
+    words.
+
+    Where pymorphy is ambiguous it does not always pick the right parse:
+    ``мочь`` ("to be able to") is parsed as a noun before the infinitive
+    because the two parses score identically. The Kaikki extract carries a
+    curated part of speech for each entry, so it breaks those ties.
+
+    Classifying every lemma takes a couple of minutes, so the result is
+    cached to parquet and keyed by the lemma list.
+    """
+    # The cache is keyed by lemma, not by position in the list. A full join
+    # does not guarantee a stable row order, so an index-keyed cache would
+    # silently attach the right labels to the wrong words after a rebuild.
+    if cache_path is not None and cache_path.exists():
+        cached = pl.read_parquet(cache_path)
+        known = {
+            row["lemma"]: (row["pos"], row["is_function_word"])
+            for row in cached.select("lemma", "pos", "is_function_word").iter_rows(
+                named=True
+            )
+        }
+        if all(lemma in known for lemma in lemmas):
+            return (
+                [known[lemma][0] for lemma in lemmas],
+                [known[lemma][1] for lemma in lemmas],
+            )
+
+    pos_labels: list[str] = []
+    is_function: list[bool] = []
+    for lemma in lemmas:
+        parsed = morph.parse(lemma)
+        label = None
+        function_tag = False
+        if parsed:
+            best = parsed[0]
+            label = pos_from_tag(best.tag)
+            function_tag = tag_head(best.tag) in FUNCTION_TAGS
+            # A tie in pymorphy's scores means the parse is genuinely
+            # ambiguous; prefer the curated Wiktionary label if we have one.
+            if len(parsed) > 1 and parsed[1].score == best.score:
+                curated = (kaikki_pos or {}).get(lemma)
+                if curated:
+                    label = curated
+        else:
+            label = (kaikki_pos or {}).get(lemma)
+
+        if not label:
+            label = "other"
+        pos_labels.append(label)
+        # A word is a function word if either source says so: pymorphy's
+        # closed-class tag, or a curated label like "preposition"/"conjunction".
+        is_function.append(
+            function_tag or label in FUNCTION_POS_LABELS
+        )
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(
+            {"lemma": lemmas, "pos": pos_labels, "is_function_word": is_function}
+        ).unique(subset=["lemma"], keep="first").write_parquet(cache_path)
+
+    return pos_labels, is_function
+
+
+def load_kaikki(path: Path, cache_path: Path | None = None) -> pl.DataFrame:
+    """Extract lemma metadata from the Kaikki Wiktionary JSONL extract.
+
+    The file is 950 MB with ~440k records, so it is streamed line by line
+    rather than loaded into memory. Only Russian entries with a POS are kept.
+    The result is cached to parquet so a rebuild does not re-parse 950 MB.
+    """
+    if cache_path is not None and cache_path.exists():
+        return pl.read_parquet(cache_path)
+
+    rows = []
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                # The extract is occasionally truncated mid-record.
+                continue
+            if record.get("lang_code") != "ru":
+                continue
+            word = record.get("word")
+            pos = record.get("pos")
+            if not word or not pos:
+                continue
+            if not is_russian_word(word):
+                continue
+
+            glosses = []
+            for sense in record.get("senses", [])[:3]:
+                for gloss in sense.get("glosses", []):
+                    if gloss not in glosses:
+                        glosses.append(gloss)
+
+            # Wiktionary gives single-letter words an "Nth letter of the
+            # Russian alphabet" sense, which is never the sense a learner
+            # wants. Drop it so the gloss starts with the grammatical one.
+            glosses = [
+                g
+                for g in glosses
+                if "letter of the Russian alphabet" not in g
+                and not g.startswith("The name of the Cyrillic script letter")
+            ]
+
+            ipa = ""
+            audio = ""
+            for sound in record.get("sounds", []):
+                if not ipa and sound.get("ipa"):
+                    ipa = sound["ipa"]
+                if not audio and sound.get("audio"):
+                    audio = sound["audio"]
+
+            rows.append(
+                {
+                    "lemma": strip_stress(word),
+                    "pos_kaikki": pos,
+                    "gloss_en": "; ".join(glosses[:3]),
+                    "ipa": ipa,
+                    "audio": audio,
+                }
+            )
+    frame = pl.DataFrame(rows)
+    # A lemma can have several POS entries; keep the first (noun is listed
+    # before verb for most nouns) and merge the glosses.
+    result = (
+        frame.group_by("lemma")
+        .agg(
+            pl.col("pos_kaikki").first().alias("pos_kaikki"),
+            pl.col("gloss_en").str.join(" | ").alias("gloss_en"),
+            pl.col("ipa").first().alias("ipa"),
+            pl.col("audio").first().alias("audio"),
+        )
+        .sort("lemma")
+    )
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        result.write_parquet(cache_path)
+    return result
+
+
+def lemmatise_surface_counts(
+    pairs: list[tuple[str, int]],
+    morph: MorphAnalyzer,
+    cache_path: Path | None = None,
+) -> tuple[list[str], list[int]]:
+    """Roll surface forms up onto their dictionary form.
+
+    Lemmatising 3.4M surface forms takes several minutes, so the result is
+    cached as a parquet file keyed by the input. Deleting the cache file (or
+    passing ``cache_path=None``) forces a fresh lemmatisation.
+    """
+    # Filter out non-Russian tokens *before* lemmatising: it is the slowest
+    # part of the pipeline and most of the noise (Latin-script fragments,
+    # punctuation) can be discarded for free.
+    filtered = [(w, c) for w, c in pairs if is_russian_word(w)]
+
+    if cache_path is not None and cache_path.exists():
+        cached = pl.read_parquet(cache_path)
+        # The cache holds the post-filter rows, so compare against that count.
+        if cached.height == len(filtered):
+            return cached["lemma"].to_list(), cached["count"].to_list()
+
+    lemmas: list[str] = []
+    counts: list[int] = []
+    for word, count in filtered:
+        lemma = strip_stress(word)
+        parsed = morph.parse(lemma)
+        if parsed:
+            lemma = parsed[0].normal_form
+        lemmas.append(lemma)
+        counts.append(count)
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"lemma": lemmas, "count": counts}).write_parquet(cache_path)
+
+    return lemmas, counts
+
+
+def build(force_download: bool = False) -> pl.DataFrame:
+    paths = sources.fetch_all(force=force_download)
+
+    pushkin = pl.DataFrame(sources.parse_pushkin(paths["pushkin"])).select(
+        "lemma", pl.col("ipm").alias("freq_pushkin"), pl.col("abs_frequency").alias("amount_pushkin")
+    )
+
+    # --- surface-form corpora -> lemmatised counts -------------------------
+    morph = MorphAnalyzer()
+
+    wiki_pairs = sources.parse_surface_counts(paths["wikipedia"])
+    sub_pairs = sources.parse_surface_counts(paths["opensub"])
+
+    wiki_lemmas, wiki_counts = lemmatise_surface_counts(
+        wiki_pairs, morph, DATA_DIR / "cache" / "wikipedia_lemmas.parquet"
+    )
+    sub_lemmas, sub_counts = lemmatise_surface_counts(
+        sub_pairs, morph, DATA_DIR / "cache" / "opensub_lemmas.parquet"
+    )
+
+    wikipedia = pl.DataFrame(
+        {"lemma": wiki_lemmas, "count": wiki_counts}
+    ).group_by("lemma").agg(pl.col("count").sum().alias("freq_wikipedia"))
+
+    opensub = pl.DataFrame({"lemma": sub_lemmas, "count": sub_counts}).group_by(
+        "lemma"
+    ).agg(pl.col("count").sum().alias("freq_opensub"))
+
+    # --- Wiktionary appendix ------------------------------------------------
+    wikt_rows = sources.parse_wiktionary(paths["wiktionary"])
+    wiktionary = pl.DataFrame(wikt_rows).group_by("lemma").agg(
+        pl.col("rank").min().alias("rank_wiktionary"),
+        pl.col("pos").first().alias("pos_wiktionary"),
+    )
+
+    # --- Kaikki enrichment --------------------------------------------------
+    kaikki = load_kaikki(paths["kaikki"], DATA_DIR / "cache" / "kaikki.parquet")
+
+    # --- merge --------------------------------------------------------------
+    # `coalesce=True` merges the join key into a single "lemma" column. A
+    # full join without it keeps the right-hand key as "lemma_right", and the
+    # second join then collides with that leftover column.
+    frame = (
+        pushkin.join(wikipedia, on="lemma", how="full", coalesce=True)
+        .join(opensub, on="lemma", how="full", coalesce=True)
+        .join(wiktionary, on="lemma", how="full", coalesce=True)
+        .join(kaikki, on="lemma", how="full", coalesce=True)
+    )
+
+    total_pushkin = pushkin["freq_pushkin"].sum() or 1
+    total_wiki = wikipedia["freq_wikipedia"].sum() or 1
+    total_sub = opensub["freq_opensub"].sum() or 1
+
+    frame = frame.with_columns(
+        (pl.col("freq_pushkin").fill_null(0) / total_pushkin * 1_000_000).alias("ipm_pushkin"),
+        (pl.col("freq_wikipedia").fill_null(0) / total_wiki * 1_000_000).alias("ipm_wikipedia"),
+        (pl.col("freq_opensub").fill_null(0) / total_sub * 1_000_000).alias("ipm_opensub"),
+        (pl.col("amount_pushkin").fill_null(0)).alias("amount_pushkin"),
+    )
+
+    frame = frame.with_columns(
+        (
+            pl.col("ipm_pushkin") * WEIGHTS["pushkin"]
+            + pl.col("ipm_wikipedia") * WEIGHTS["wikipedia"]
+            + pl.col("ipm_opensub") * WEIGHTS["opensub"]
+        ).alias("ipm")
+    )
+
+    # Part of speech and function-word flag, from pymorphy. The Wiktionary
+    # appendix is kept alongside as the curated rank/label, but it labels
+    # every preposition and conjunction as "other", so it cannot be used on
+    # its own to tell function words apart.
+    lemma_list = frame["lemma"].to_list()
+    kaikki_pos = {
+        row["lemma"]: KAIKKI_POS.get(row["pos_kaikki"], "other")
+        for row in kaikki.select("lemma", "pos_kaikki").iter_rows(named=True)
+        if row["pos_kaikki"]
+    }
+    pos_labels, is_function = classify_lemmas(
+        lemma_list, morph, kaikki_pos, DATA_DIR / "cache" / "pos.parquet"
+    )
+
+    frame = frame.with_columns(
+        pl.Series("pos", pos_labels),
+        pl.Series("is_function_word", is_function),
+    )
+
+    frame = frame.with_columns(
+        pl.col("freq_wikipedia").fill_null(0).alias("freq_wikipedia"),
+        pl.col("freq_opensub").fill_null(0).alias("freq_opensub"),
+        pl.col("freq_pushkin").fill_null(0.0).alias("freq_pushkin"),
+        pl.col("amount_pushkin").fill_null(0).alias("amount_pushkin"),
+    )
+
+    # `amount` is the raw occurrence count across the two surface-form
+    # corpora (Wikipedia + OpenSubtitles), which are the only ones that
+    # report raw counts. The Pushkin column keeps its own count separately
+    # because its corpus is a different size.
+    frame = frame.with_columns(
+        (pl.col("freq_wikipedia") + pl.col("freq_opensub")).alias("amount")
+    )
+
+    # The lemma is a tiebreaker so the ranking is deterministic across
+    # rebuilds -- without it, rows with equal ipm can swap places.
+    frame = frame.filter(pl.col("ipm") > 0).sort(
+        ["ipm", "lemma"], descending=[True, False]
+    )
+
+    frame = frame.with_columns(
+        pl.col("ipm").log10().round(3).alias("log"),
+        pl.col("lemma").str.len_chars().alias("length"),
+    )
+    frame = frame.with_columns(
+        pl.col("lemma").map_elements(
+            lambda w: count_syllables(w), return_dtype=pl.Int64
+        ).alias("syllables")
+    )
+
+    frame = frame.with_row_index("rank", offset=1).with_columns(
+        pl.col("rank").cast(pl.Int64)
+    )
+
+    # Normalised 0..1 score for the API: the most common lemma scores 1.0.
+    max_ipm = frame["ipm"].max() or 1.0
+    frame = frame.with_columns((pl.col("ipm") / max_ipm).round(6).alias("freq"))
+
+    ordered = [
+        "lemma", "pos", "freq", "ipm", "log", "rank", "amount",
+        "freq_pushkin", "freq_wikipedia", "freq_opensub",
+        "amount_pushkin",
+        "rank_wiktionary", "pos_wiktionary",
+        "gloss_en", "ipa", "audio",
+        "syllables", "length", "is_function_word",
+    ]
+    return frame.select(ordered)
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Build the Russian frequency table")
+    parser.add_argument("--force", action="store_true", help="re-download sources")
+    args = parser.parse_args()
+
+    frame = build(force_download=args.force)
+    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(DATA_PATH)
+    print(f"wrote {DATA_PATH} ({DATA_PATH.stat().st_size:,} bytes)")
+    print(f"rows: {frame.height:,}")
+    print(frame.head(15))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Russian Frequency Lookup</title>
+    <style>
+        :root {
+            --bg: #11141a;
+            --panel: #191d26;
+            --border: #2a3040;
+            --text: #e6e9ef;
+            --muted: #8b93a7;
+            --accent: #6ea8fe;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            padding: 2rem 1rem;
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            line-height: 1.5;
+        }
+        .wrap { max-width: 900px; margin: 0 auto; }
+        h1 { font-size: 1.5rem; margin: 0 0 0.25rem; }
+        .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 1.5rem; }
+        form { display: flex; gap: 0.5rem; margin-bottom: 1.5rem; }
+        input {
+            flex: 1;
+            padding: 0.65rem 0.85rem;
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            color: var(--text);
+            font-size: 1rem;
+        }
+        input:focus { outline: none; border-color: var(--accent); }
+        button {
+            padding: 0.65rem 1.1rem;
+            background: var(--accent);
+            border: none;
+            border-radius: 6px;
+            color: #0b0e14;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        button:disabled { opacity: 0.5; cursor: default; }
+        table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+        th, td {
+            text-align: left;
+            padding: 0.5rem 0.6rem;
+            border-bottom: 1px solid var(--border);
+            font-size: 0.92rem;
+        }
+        th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+        td.ru { font-size: 1.05rem; }
+        td.num { text-align: right; font-variant-numeric: tabular-nums; }
+        .pos {
+            display: inline-block;
+            padding: 0.05rem 0.45rem;
+            border-radius: 4px;
+            background: var(--panel);
+            border: 1px solid var(--border);
+            color: var(--muted);
+            font-size: 0.75rem;
+        }
+        .gloss { color: var(--muted); }
+        .err { color: #f2777a; }
+        .hint { color: var(--muted); font-size: 0.85rem; margin-top: 0.5rem; }
+        pre {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 0.9rem;
+            overflow-x: auto;
+            font-size: 0.85rem;
+        }
+        .tabs { display: flex; gap: 1rem; margin-bottom: 0.5rem; }
+        .tab { cursor: pointer; color: var(--muted); font-size: 0.9rem; padding-bottom: 0.4rem; }
+        .tab.active { color: var(--text); border-bottom: 2px solid var(--accent); }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <h1>Russian Frequency Lookup</h1>
+    <div class="sub">
+        How common is a Russian word? Look it up to decide what to study next.
+    </div>
+
+    <form id="form">
+        <input
+            type="text"
+            id="words"
+            placeholder="Enter Russian words separated by spaces"
+            autocomplete="off"
+            autofocus
+        />
+        <button type="submit" id="submit">Look up</button>
+    </form>
+    <div class="hint" id="hint">
+        Words are matched in any inflected form &mdash; <code>делаю</code>, <code>делал</code> and
+        <code>делать</code> all resolve to the same entry.
+    </div>
+
+    <div class="tabs">
+        <span class="tab active" data-view="table">Table</span>
+        <span class="tab" data-view="json">JSON</span>
+    </div>
+
+    <div id="output"></div>
+</div>
+
+<script>
+    const form = document.getElementById("form");
+    const output = document.getElementById("output");
+    const submit = document.getElementById("submit");
+    const wordsInput = document.getElementById("words");
+    let view = "table";
+
+    document.querySelectorAll(".tab").forEach((tab) => {
+        tab.addEventListener("click", () => {
+            document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+            tab.classList.add("active");
+            view = tab.dataset.view;
+            if (lastData) render(lastData);
+        });
+    });
+
+    let lastData = null;
+
+    function esc(text) {
+        const div = document.createElement("div");
+        div.textContent = text == null ? "" : String(text);
+        return div.innerHTML;
+    }
+
+    function render(data) {
+        if (!data.length) {
+            output.innerHTML = '<p class="err">No matching words found.</p>';
+            return;
+        }
+        if (view === "json") {
+            output.innerHTML = "<pre>" + esc(JSON.stringify(data, null, 2)) + "</pre>";
+            return;
+        }
+        const rows = data
+            .map(
+                (d) => `
+            <tr>
+                <td class="num">${esc(d.rank)}</td>
+                <td class="ru">${esc(d.lemma)}</td>
+                <td><span class="pos">${esc(d.pos)}</span></td>
+                <td class="num">${esc(d.ipm ? d.ipm.toFixed(1) : "")}</td>
+                <td class="num">${esc(d.syllables)}</td>
+                <td class="gloss">${esc(d.gloss_en)}</td>
+            </tr>`
+            )
+            .join("");
+        output.innerHTML = `
+            <table>
+                <thead>
+                    <tr>
+                        <th>Rank</th><th>Word</th><th>POS</th>
+                        <th>Per million</th><th>Syl</th><th>Gloss</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>`;
+    }
+
+    form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const words = wordsInput.value.trim();
+        if (!words) return;
+
+        submit.disabled = true;
+        output.innerHTML = "<p>Looking up…</p>";
+        try {
+            const response = await fetch(`/api/freq?words=${encodeURIComponent(words)}`);
+            if (!response.ok) {
+                const detail = await response.text();
+                throw new Error(detail);
+            }
+            lastData = await response.json();
+            render(lastData);
+        } catch (err) {
+            output.innerHTML = '<p class="err">Error: ' + esc(err.message) + "</p>";
+        } finally {
+            submit.disabled = false;
+        }
+    });
+</script>
+</body>
+</html>
