@@ -16,12 +16,52 @@ same shape so the two are interchangeable.
 
 ```sh
 uv sync
-uv run python build.py      # downloads sources, builds assets/data.parquet
-uv run python main.py       # serves on http://127.0.0.1:8000
+uv run python build.py             # downloads sources, builds assets/data.parquet
+uv run streamlit run dashboard/app.py   # the dashboard on :8501
+uv run python main.py              # the lookup API on :8000
 ```
 
-Then open <http://127.0.0.1:8000> and type some Russian words in any
-inflected form — `делаю`, `делал` and `делать` all resolve to `делать`.
+Then open <http://127.0.0.1:8501> for the dashboard, or
+<http://127.0.0.1:8000> for the lookup page. Both resolve inflected
+forms — `делаю`, `делал` and `делать` all find `делать`.
+
+## The dashboard
+
+Four tabs, built with Streamlit.
+
+**Explorer** — the top 20,000 words, filterable by part of speech, cognate
+language, syllable count, how many films the word appears in, and whether it
+is already in Anki. Sortable by any column. The cognate column names the
+languages (`en de`, `en es fr de it`).
+
+**Word** — everything known about one word: frequency and spread, a breakdown
+of which corpus its frequency comes from, cognates, etymology and root, the
+derivation (`вода` = `водить` + `-а`), related words, and example sentences.
+
+**Morphology** — suffix, prefix and root families. The `-ся` suffix alone
+covers 2,208 words; pick a family and see its members ranked by frequency.
+
+**Weights** — sliders for the four corpus weights plus a contextual-diversity
+weight, applied on button press rather than on every movement of a slider.
+Re-ranking the full table takes about 240 ms.
+
+The etymological data — cognates, roots, derivations, related words and
+example sentences — comes from the Wiktionary etymology templates in the
+Kaikki extract. Over the top 20,000: 3,133 words have a cognate (167
+English, 74 German, 14 French, 8 Italian, 3 Spanish), 8,882 have an
+explicit derivation, and 6,417 have example sentences.
+
+### Marking what is already in Anki
+
+The dashboard reads `data/anki_words.txt` rather than the Anki database, so
+Anki does not need to be running. Populate it with:
+
+```sh
+uv run python anki_hooks.py --collection /path/to/collection.anki2 --deck Russian
+```
+
+The words are read out of the note fields, so HTML is stripped and case and
+stress marks are normalised. The file is gitignored.
 
 ## Data sources
 
@@ -119,6 +159,10 @@ Wiktionary lists are already lemmas.
 | `freq_wikipedia` | Count in Russian Wikipedia |
 | `freq_opensub` | Count in OpenSubtitles |
 | `freq_podcast` | Count in the Russian With Max podcast |
+| `ipm_pushkin` | Per-million rate in the DetCorpus children's corpus |
+| `ipm_wikipedia` | Per-million rate in Russian Wikipedia |
+| `ipm_opensub` | Per-million rate in OpenSubtitles |
+| `ipm_podcast` | Per-million rate in the Russian With Max podcast |
 | `rank_wiktionary` | Rank in the Wiktionary top-5000 appendix, if present |
 | `pos_wiktionary` | Part of speech from that appendix, if present |
 | `gloss_en` | English gloss from Wiktionary |
@@ -127,6 +171,21 @@ Wiktionary lists are already lemmas.
 | `syllables` | Vowel count |
 | `length` | Character count |
 | `is_function_word` | True for prepositions, conjunctions, particles |
+| `is_cognate` | True if the word has a cognate in English, Spanish, French, German or Italian |
+| `cognate_en` … `cognate_it` | Per-language flags, same five languages |
+| `in_anki` | True if the word is already in your Anki deck |
+
+The four `ipm_*` columns are the per-corpus rates the blend is built from.
+The dashboard weights these rather than the raw counts, because the corpora
+are wildly different sizes — the podcast transcript has a few thousand tokens
+against OpenSubtitles' hundreds of millions.
+
+`assets/enrichment.parquet` holds the detailed etymological data, keyed by
+lemma: the cognates themselves, the reconstructed root, the derivation, the
+related words, and the example sentences. It is a separate file because the
+list-valued columns add ~50 MB per million rows, which was enough to OOM the
+build on an 8 GB machine — and the enrichment only covers the top slice
+anyway.
 
 ## API
 
