@@ -95,18 +95,20 @@ def sidebar() -> dict:
 
     filters["search"] = st.sidebar.text_input(
         "Search",
+        key="search",
         placeholder="Russian or English substring",
         help="Matches the Russian lemma or the English gloss.",
     )
 
     all_pos = sorted(get_browse()["pos"].unique().to_list())
     filters["pos"] = st.sidebar.multiselect(
-        "Part of speech", all_pos, default=[]
+        "Part of speech", all_pos, key="pos", default=[]
     )
 
     filters["cognate_langs"] = st.sidebar.multiselect(
         "Cognate with",
         [queries.COGNATE_LANG_NAMES[lang] for lang in queries.COGNATE_LANGS],
+        key="cognate_langs",
         default=[],
         help="Words that share a root with a word in that language.",
     )
@@ -117,24 +119,24 @@ def sidebar() -> dict:
     ]
 
     filters["only_content"] = st.sidebar.checkbox(
-        "Content words only", value=False,
+        "Content words only", key="only_content", value=False,
         help="Hide prepositions, conjunctions and particles.",
     )
 
     max_syll = int(get_browse()["syllables"].max())
     filters["max_syllables"] = st.sidebar.slider(
-        "Max syllables", 1, max_syll, max_syll
-    )
+        "Max syllables", 1, max_syll, max_syll, key="max_syllables")
 
     filters["min_docs"] = st.sidebar.slider(
-        "Appears in at least N films", 0, 26_000, 0, step=500,
+        "Appears in at least N films", 0, 26_000, 0, key="min_docs", step=500,
         help="Contextual diversity: how many distinct films the word is in.",
     )
 
     anki = get_anki_words()
     if anki:
         filters["anki"] = st.sidebar.radio(
-            "In Anki", ["All", "Only added", "Not added"], horizontal=True
+            "In Anki", ["All", "Only added", "Not added"],
+            key="anki", horizontal=True,
         )
     else:
         filters["anki"] = "All"
@@ -175,12 +177,20 @@ def tab_explorer() -> None:
         ],
         index=0,
     )
-    descending = st.checkbox(
-        "Descending", value=False,
-        help="On by default for numeric columns, where larger is more common.",
+    # "Ascending" rather than "Descending": for a rank column, ascending
+    # *is* "most common first", and for a numeric column the interesting
+    # default is descending -- larger ipm, more films, more syllables.
+    # A single checkbox cannot have two defaults, so the direction is
+    # resolved per column here.
+    ascending = st.checkbox(
+        "Ascending", value=False,
+        help="Rank and word are always most-common-first. "
+             "Everything else defaults to largest-first.",
     )
     if sort_column in ("rank", "lemma"):
         descending = False
+    else:
+        descending = not ascending
 
     frame = filtered(filters)
     frame = queries.sort_browse(frame, sort_column, descending)
@@ -194,8 +204,8 @@ def tab_explorer() -> None:
         frame.select(
             "lemma", "pos", "rank", "ipm", "doc_freq", "syllables",
             "gloss_en", "is_cognate", "in_anki",
-        ).head(500),
-        use_container_width=True,
+        ),
+        width="stretch",
         height=520,
         column_config={
             "lemma": st.column_config.TextColumn("Word", width="small"),
@@ -220,7 +230,7 @@ def tab_word() -> None:
 
     table = get_table()
     lemma = st.text_input(
-        "Russian word", placeholder="вода, делать, окно…",
+        "Russian word", key="word_query", placeholder="вода, делать, окно…",
         help="Inflected forms resolve to the dictionary form.",
     )
     if not lemma.strip():
@@ -334,6 +344,7 @@ def tab_morphology() -> None:
     kind = st.radio(
         "Group by",
         ["suffix", "prefix", "root"],
+        key="morph_group",
         horizontal=True,
     )
     label = {"suffix": "Suffix", "prefix": "Prefix", "root": "Root"}[kind]
@@ -374,7 +385,7 @@ def tab_morphology() -> None:
     st.caption(f"{len(members)} words in this family")
     st.dataframe(
         frame,
-        use_container_width=True,
+        width="stretch",
         height=420,
         column_config={
             "lemma": st.column_config.TextColumn("Word", width="small"),
@@ -403,11 +414,11 @@ def tab_weights() -> None:
 
     c1, c2 = st.columns(2)
     with c1:
-        w_pushkin = st.slider("Children's literature", 0.0, 1.0, 0.10, 0.05)
-        w_wiki = st.slider("Wikipedia", 0.0, 1.0, 0.25, 0.05)
+        w_pushkin = st.slider("Children's literature", 0.0, 1.0, 0.10, 0.05, key="w_pushkin")
+        w_wiki = st.slider("Wikipedia", 0.0, 1.0, 0.25, 0.05, key="w_wiki")
     with c2:
-        w_subs = st.slider("Subtitles", 0.0, 1.0, 0.50, 0.05)
-        w_pod = st.slider("Podcast", 0.0, 1.0, 0.15, 0.05)
+        w_subs = st.slider("Subtitles", 0.0, 1.0, 0.50, 0.05, key="w_subs")
+        w_pod = st.slider("Podcast", 0.0, 1.0, 0.15, 0.05, key="w_pod")
 
     ranking = st.selectbox(
         "Ranking",
@@ -420,7 +431,7 @@ def tab_weights() -> None:
     )
     cd_weight = st.slider(
         "Contextual diversity weight", 0.0, 1.0, 0.5, 0.05,
-        disabled=ranking != "blend",
+        key="w_cd", disabled=ranking != "blend",
     )
 
     total = w_pushkin + w_wiki + w_subs + w_pod
@@ -428,7 +439,7 @@ def tab_weights() -> None:
         st.warning("The weights sum to zero — nothing to rank with.")
         return
 
-    apply = st.button("Apply weights", type="primary")
+    apply = st.button("Apply weights", key="apply_weights", type="primary")
     if not apply and "weighted" not in st.session_state:
         st.info("Press **Apply weights** to re-rank with these values.")
         return
@@ -472,7 +483,7 @@ def tab_weights() -> None:
         top.select(
             "new_rank", "lemma", "pos", "weighted_ipm", "doc_freq", "gloss_en"
         ),
-        use_container_width=True,
+        width="stretch",
         height=380,
         column_config={
             "new_rank": st.column_config.NumberColumn("Rank", format="%d"),
@@ -494,7 +505,7 @@ def tab_weights() -> None:
             moved.sort("delta").select(
                 "new_rank", "lemma", "pos", "delta", "gloss_en"
             ).head(15),
-            use_container_width=True,
+            width="stretch",
             column_config={
                 "new_rank": st.column_config.NumberColumn("New rank", format="%d"),
                 "lemma": st.column_config.TextColumn("Word", width="small"),

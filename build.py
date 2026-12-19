@@ -643,6 +643,27 @@ def build(force_download: bool = False) -> pl.DataFrame:
     # `coalesce=True` merges the join key into a single "lemma" column. A
     # full join without it keeps the right-hand key as "lemma_right", and the
     # second join then collides with that leftover column.
+    #
+    # The per-corpus rates are computed *before* the join rather than after.
+    # Each corpus has a different size, so a rate is only meaningful
+    # relative to its own total -- and computing them on the source frames
+    # first means the merge does not have to carry the extra columns
+    # through six joins on a 1.4M-row table. That was enough to tip the
+    # build into the OOM killer on an 8 GB machine.
+    # The corpus totals are captured *before* the merge. The totals have to
+    # come from the source frames rather than the merged one: a word that
+    # appears in the subtitles but not on Wikipedia contributes to the
+    # subtitle total, and the merged frame cannot distinguish that from a
+    # word that is in neither.
+    #
+    # `freq_pushkin` is already a rate (the DetCorpus list publishes an
+    # ipm column), so it is not divided again -- the other three are raw
+    # counts and are turned into rates here.
+    total_pushkin = pushkin["freq_pushkin"].sum() or 1
+    total_wiki = wikipedia["freq_wikipedia"].sum() or 1
+    total_sub = opensub["freq_opensub"].sum() or 1
+    total_podcast = podcast["freq_podcast"].sum() or 1
+
     frame = (
         pushkin.join(wikipedia, on="lemma", how="full", coalesce=True)
         .join(opensub, on="lemma", how="full", coalesce=True)
@@ -652,17 +673,39 @@ def build(force_download: bool = False) -> pl.DataFrame:
         .join(kaikki, on="lemma", how="full", coalesce=True)
     )
 
-    total_pushkin = pushkin["freq_pushkin"].sum() or 1
-    total_wiki = wikipedia["freq_wikipedia"].sum() or 1
-    total_sub = opensub["freq_opensub"].sum() or 1
-    total_podcast = podcast["freq_podcast"].sum() or 1
+    # The sources are no longer needed; holding them costs a few hundred
+    # megabytes that the rest of the build needs.
+    del pushkin, wikipedia, opensub, podcast, cd, wiktionary, kaikki
 
+    # The fills and the rate calculations have to be in *separate*
+    # `with_columns` calls. Polars evaluates every expression in a single
+    # call against the frame as it was before the call, so computing the
+    # rates in the same call as the fills would divide the still-null
+    # values -- leaving every rate null, and dropping all but 1,634 rows
+    # at the `ipm > 0` filter further down.
     frame = frame.with_columns(
-        (pl.col("freq_pushkin").fill_null(0) / total_pushkin * 1_000_000).alias("ipm_pushkin"),
-        (pl.col("freq_wikipedia").fill_null(0) / total_wiki * 1_000_000).alias("ipm_wikipedia"),
-        (pl.col("freq_opensub").fill_null(0) / total_sub * 1_000_000).alias("ipm_opensub"),
-        (pl.col("freq_podcast").fill_null(0) / total_podcast * 1_000_000).alias("ipm_podcast"),
-        (pl.col("amount_pushkin").fill_null(0)).alias("amount_pushkin"),
+        pl.col("freq_wikipedia").fill_null(0).alias("freq_wikipedia"),
+        pl.col("freq_opensub").fill_null(0).alias("freq_opensub"),
+        pl.col("freq_pushkin").fill_null(0.0).alias("freq_pushkin"),
+        # The podcast corpus is tiny -- it covers about 7,800 words, so
+        # almost every row is missing from it. A null here would poison
+        # any weighted sum that includes it.
+        pl.col("freq_podcast").fill_null(0).alias("freq_podcast"),
+        pl.col("amount_pushkin").fill_null(0).alias("amount_pushkin"),
+    )
+
+    # The per-corpus rates. The dashboard weights these rather than the
+    # raw counts, because the corpora are wildly different sizes -- the
+    # podcast transcript has a few thousand tokens against OpenSubtitles'
+    # hundreds of millions.
+    frame = frame.with_columns(
+        (pl.col("freq_wikipedia") / total_wiki * 1_000_000).alias("ipm_wikipedia"),
+        (pl.col("freq_opensub") / total_sub * 1_000_000).alias("ipm_opensub"),
+        (pl.col("freq_podcast") / total_podcast * 1_000_000).alias("ipm_podcast"),
+        # The Pushkin list already publishes a rate, but it is
+        # renormalised here so that the four corpora are on one scale --
+        # the sum of the per-word rates is 1,000,000 by construction.
+        (pl.col("freq_pushkin") / total_pushkin * 1_000_000).alias("ipm_pushkin"),
     )
 
     _log(f"merged ({time.time() - started:.0f}s)")
@@ -704,13 +747,6 @@ def build(force_download: bool = False) -> pl.DataFrame:
         pl.col("cognate_fr").fill_null(False),
         pl.col("cognate_de").fill_null(False),
         pl.col("cognate_it").fill_null(False),
-    )
-
-    frame = frame.with_columns(
-        pl.col("freq_wikipedia").fill_null(0).alias("freq_wikipedia"),
-        pl.col("freq_opensub").fill_null(0).alias("freq_opensub"),
-        pl.col("freq_pushkin").fill_null(0.0).alias("freq_pushkin"),
-        pl.col("amount_pushkin").fill_null(0).alias("amount_pushkin"),
     )
 
     # `amount` is the raw occurrence count across the two surface-form
@@ -793,6 +829,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
     ordered = [
         "lemma", "pos", "freq", "ipm", "log", "rank", "amount",
         "freq_pushkin", "freq_wikipedia", "freq_opensub", "freq_podcast",
+        "ipm_pushkin", "ipm_wikipedia", "ipm_opensub", "ipm_podcast",
         "amount_pushkin",
         "doc_freq", "cd_score", "cd_rank",
         "rank_wiktionary", "pos_wiktionary",

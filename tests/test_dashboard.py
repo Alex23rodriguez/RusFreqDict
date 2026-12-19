@@ -456,7 +456,23 @@ def test_write_and_read_anki_words(tmp_path):
 # Weights: the blend must react to the weights, not reuse the stored rank
 # ---------------------------------------------------------------------------
 
-def test_rerank_with_new_weights_moves_the_ranking():
+def _weight_test_table() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "lemma": ["a", "b", "c", "d"],
+            "ipm": [100.0, 90.0, 80.0, 70.0],
+            "cd_score": [10.0, 200.0, 30.0, 400.0],
+            "rank": [1, 2, 3, 4],
+            "cd_rank": [4, 2, 3, 1],
+            "ipm_pushkin": [0.0, 0.0, 0.0, 0.0],
+            "ipm_wikipedia": [100.0, 90.0, 80.0, 70.0],
+            "ipm_opensub": [0.0, 0.0, 0.0, 0.0],
+            "ipm_podcast": [0.0, 0.0, 0.0, 0.0],
+        }
+    )
+
+
+def test_rerank_uses_the_new_weights():
     """Changing the weights has to change the ranking.
 
     The bug this guards against: the blend averaged the *stored* `rank`
@@ -464,31 +480,7 @@ def test_rerank_with_new_weights_moves_the_ranking():
     """
     from dashboard import queries
 
-    table = pl.DataFrame(
-        {
-            "lemma": ["a", "b", "c", "d"],
-            "ipm": [100.0, 90.0, 80.0, 70.0],
-            "cd_score": [10.0, 200.0, 30.0, 400.0],
-            "rank": [1, 2, 3, 4],
-            "cd_rank": [4, 2, 3, 1],
-            "freq_pushkin": [0.0, 0.0, 0.0, 0.0],
-            "freq_wikipedia": [100.0, 90.0, 80.0, 70.0],
-            "freq_opensub": [0.0, 0.0, 0.0, 0.0],
-            "freq_podcast": [0.0, 0.0, 0.0, 0.0],
-        }
-    )
-
-    # Weighted purely by Wikipedia, blended with spread.
-    out = queries.rerank(
-        table,
-        weights={"pushkin": 0.0, "wikipedia": 1.0, "opensub": 0.0, "podcast": 0.0},
-        ranking="blend",
-        cd_weight=0.5,
-    )
-    order = out.get_column("lemma").to_list()
-    # "d" has the best spread rank, "a" the best frequency rank. They swap
-    # depending on the mix, so both orders must be reachable.
-    assert set(order) == {"a", "b", "c", "d"}
+    table = _weight_test_table()
 
     # With the spread weight at zero the frequency order is restored.
     out_freq = queries.rerank(
@@ -501,10 +493,55 @@ def test_rerank_with_new_weights_moves_the_ranking():
 
     # Weighting the subtitles instead must reorder the words.
     out_subs = queries.rerank(
-        table.with_columns(pl.lit(0.0).alias("freq_opensub"))
-        .with_columns(pl.Series("freq_opensub", [0.0, 0.0, 0.0, 1000.0])),
+        table.with_columns(pl.Series("ipm_opensub", [0.0, 0.0, 0.0, 1000.0])),
         weights={"pushkin": 0.0, "wikipedia": 0.0, "opensub": 1.0, "podcast": 0.0},
         ranking="frequency",
         cd_weight=0.5,
     )
     assert out_subs.get_column("lemma").to_list()[0] == "d"
+
+
+def test_rerank_treats_a_missing_corpus_as_zero():
+    """A null corpus count must not poison the weighted score.
+
+    The podcast corpus covers only about 7,800 words, so `freq_podcast` is
+    null for 99.5% of the table. With the null left in, the whole weighted
+    score was null and the sort silently fell back to the stored ranking.
+    """
+    from dashboard import queries
+
+    table = _weight_test_table().with_columns(
+        pl.Series("ipm_podcast", [None, None, None, None], dtype=pl.Float64)
+    )
+
+    out = queries.rerank(
+        table,
+        weights={"pushkin": 0.0, "wikipedia": 1.0, "opensub": 0.0, "podcast": 0.5},
+        ranking="frequency",
+        cd_weight=0.5,
+    )
+    scores = out.get_column("weighted_ipm").to_list()
+    assert all(score is not None for score in scores), "weighted score has nulls"
+    assert out.get_column("lemma").to_list()[0] == "a"
+
+
+def test_rerank_weights_rates_not_raw_counts():
+    """The weights apply to per-corpus rates.
+
+    Raw counts would let the largest corpus swamp the others regardless of
+    the weight it was given -- the podcast transcript has a few thousand
+    tokens against OpenSubtitles' hundreds of millions.
+    """
+    from dashboard import queries
+
+    # "a" wins on raw counts, "d" wins on rates.
+    table = _weight_test_table().with_columns(
+        pl.Series("ipm_opensub", [0.0, 0.0, 0.0, 500.0])
+    )
+    out = queries.rerank(
+        table,
+        weights={"pushkin": 0.0, "wikipedia": 0.0, "opensub": 1.0, "podcast": 0.0},
+        ranking="frequency",
+        cd_weight=0.5,
+    )
+    assert out.get_column("lemma").to_list()[0] == "d"

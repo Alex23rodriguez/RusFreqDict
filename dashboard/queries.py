@@ -158,11 +158,21 @@ def rerank(
     reused from the stored ``rank`` column -- otherwise moving the sliders
     would change nothing in a blended ranking.
     """
+    # The weights are applied to the per-corpus *rates*, not the raw
+    # counts. The corpora are wildly different sizes -- the podcast
+    # transcript has a few thousand tokens, OpenSubtitles has hundreds of
+    # millions -- so weighting raw counts would let one corpus swamp the
+    # others no matter what weight it was given. This is the same thing
+    # build.py does when it computes the blended `ipm`.
+    #
+    # A missing corpus count must count as zero, not poison the sum: the
+    # podcast corpus only covers about 7,800 words, so `freq_podcast` is
+    # null for 99.5% of the table.
     weighted = (
-        pl.col("freq_pushkin") * weights.get("pushkin", 0.0)
-        + pl.col("freq_wikipedia") * weights.get("wikipedia", 0.0)
-        + pl.col("freq_opensub") * weights.get("opensub", 0.0)
-        + pl.col("freq_podcast") * weights.get("podcast", 0.0)
+        pl.col("ipm_pushkin").fill_null(0) * weights.get("pushkin", 0.0)
+        + pl.col("ipm_wikipedia").fill_null(0) * weights.get("wikipedia", 0.0)
+        + pl.col("ipm_opensub").fill_null(0) * weights.get("opensub", 0.0)
+        + pl.col("ipm_podcast").fill_null(0) * weights.get("podcast", 0.0)
     ).alias("weighted_ipm")
 
     out = frame.with_columns(weighted)

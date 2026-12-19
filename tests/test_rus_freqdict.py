@@ -196,6 +196,7 @@ def test_built_parquet_schema():
     expected = {
         "lemma", "pos", "freq", "ipm", "log", "rank", "amount",
         "freq_pushkin", "freq_wikipedia", "freq_opensub", "freq_podcast",
+        "ipm_pushkin", "ipm_wikipedia", "ipm_opensub", "ipm_podcast",
         "amount_pushkin",
         "doc_freq", "cd_score", "cd_rank",
         "rank_wiktionary", "pos_wiktionary",
@@ -387,3 +388,27 @@ def test_ranking_matches_the_configured_mode():
         top = frame.head(50)
         assert top["ipm"].max() > 1000
         assert top["cd_score"].max() > 100
+
+def test_built_table_has_the_full_row_count():
+    """A rebuild must not silently collapse the table.
+
+    Regression guard: an earlier version of the build computed the
+    per-corpus rates *before* the merge, so a word missing from a corpus
+    got a null rate instead of zero. The null then poisoned the blended
+    `ipm`, and the `ipm > 0` filter dropped almost every row -- leaving
+    1,634 rows instead of 1.4 million, with no error raised anywhere.
+    """
+    path = Path(__file__).resolve().parent.parent / "assets" / "data.parquet"
+    if not path.exists():
+        pytest.skip("data.parquet not built yet")
+    frame = pl.read_parquet(path)
+    assert frame.height > 1_000_000, f"only {frame.height:,} rows"
+
+    # Every rate must be present and non-null for every row.
+    for column in ("ipm_pushkin", "ipm_wikipedia", "ipm_opensub", "ipm_podcast"):
+        assert column in frame.columns, f"missing column: {column}"
+        nulls = frame.filter(pl.col(column).is_null()).height
+        assert nulls == 0, f"{column} has {nulls:,} nulls"
+
+    # And the blended score must be complete too.
+    assert frame.filter(pl.col("ipm").is_null()).height == 0
