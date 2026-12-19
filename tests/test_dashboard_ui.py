@@ -236,3 +236,53 @@ def test_anki_flag_defaults_to_false():
     at = run()
     frame = at.dataframe[0].value
     assert frame["in_anki"].sum() == 0
+
+# ---------------------------------------------------------------------------
+# Click-to-select: a row click in the Explorer fills the Word tab
+# ---------------------------------------------------------------------------
+
+def test_clicking_a_row_fills_the_word_tab():
+    """A row click in the Explorer has to reach the Word tab.
+
+    The two tabs are in the same page, so they talk through session_state:
+    the Explorer writes the selected lemma into "selected_word", and the
+    Word tab copies it into its own input.
+    """
+    at = run()
+
+    # Simulate the click the browser sends: the dataframe's widget state
+    # gets a row index.
+    at.session_state["explorer_table"] = {
+        "selection": {"rows": [1], "columns": [], "cells": []}
+    }
+    at.run()
+
+    # The Explorer should now name the selected word.
+    text = texts(at)
+    assert "selected" in text
+
+    # And the Word tab's input should hold it.
+    assert at.text_input(key="word_query").value != ""
+
+
+def test_the_selected_word_reaches_the_word_tab():
+    """The Word tab shows the details of the clicked word."""
+    at = run()
+    at.session_state["explorer_table"] = {
+        "selection": {"rows": [0], "columns": [], "cells": []}
+    }
+    at.run()
+
+    query = at.text_input(key="word_query").value
+    assert query, "the word input was not filled from the selection"
+
+    # The Word tab renders its insights for that word.
+    text = texts(at)
+    assert "Where the frequency comes from" in text
+
+
+def test_no_selection_leaves_the_word_tab_empty():
+    """With nothing selected the Word tab asks for a word."""
+    at = run()
+    assert at.text_input(key="word_query").value == ""
+    assert "Type a Russian word" in texts(at)

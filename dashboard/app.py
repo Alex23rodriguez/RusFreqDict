@@ -203,6 +203,9 @@ def tab_explorer() -> None:
     # separate checkboxes, so it stays readable in the table.
     frame = queries.cognate_label(frame)
 
+    # Clicking a row fills the Word tab with it. Streamlit's dataframe
+    # needs `on_select="rerun"` for a row selection to be reported at all;
+    # without it the table is read-only.
     st.dataframe(
         frame.select(
             "lemma", "pos", "rank", "ipm", "doc_freq", "syllables",
@@ -210,6 +213,9 @@ def tab_explorer() -> None:
         ),
         width="stretch",
         height=520,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="explorer_table",
         column_config={
             "lemma": st.column_config.TextColumn("Word", width="small"),
             "pos": st.column_config.TextColumn("POS", width="small"),
@@ -227,6 +233,38 @@ def tab_explorer() -> None:
         },
     )
 
+    # A row click writes the word into the shared session state, which the
+    # Word tab then picks up. The Word tab lives in a different tab of the
+    # same page, so the two communicate through session_state rather than
+    # through a return value.
+    chosen = _selected_word(frame)
+    if chosen:
+        st.session_state["selected_word"] = chosen
+        st.caption(f"**{chosen}** selected — open the **Word** tab for the details.")
+
+
+def _selected_word(frame: pl.DataFrame) -> str | None:
+    """The word in the selected row, if any.
+
+    The selection is read from the widget's session state rather than from
+    the value st.dataframe returned: the returned DataframeState is empty
+    on the run that the click triggers, because the widget state is
+    applied to the *next* rerun. The state dict is the source of truth.
+
+    The rows are indices into the frame that was passed to st.dataframe,
+    so the index has to be mapped back to a lemma.
+    """
+    state = st.session_state.get("explorer_table")
+    if not isinstance(state, dict):
+        return None
+    rows = (state.get("selection") or {}).get("rows") or []
+    if not rows:
+        return None
+    index = rows[0]
+    if index is None or index >= frame.height:
+        return None
+    return str(frame.get_column("lemma")[index])
+
 
 # ---------------------------------------------------------------------------
 # Tab: Word insights
@@ -236,12 +274,22 @@ def tab_word() -> None:
     st.subheader("Word")
 
     table = get_table()
+
+    # A row clicked in the Explorer tab becomes the query here. The text
+    # input is keyed, so its value has to be set through session_state
+    # before the widget is created -- writing to it after the fact raises
+    # a StreamlitAPIException.
+    picked = st.session_state.get("selected_word")
+    if picked and st.session_state.get("word_query") != picked:
+        st.session_state["word_query"] = picked
+
     lemma = st.text_input(
         "Russian word", key="word_query", placeholder="вода, делать, окно…",
-        help="Inflected forms resolve to the dictionary form.",
+        help="Inflected forms resolve to the dictionary form. "
+             "Click a row in the Explorer to fill this in.",
     )
     if not lemma.strip():
-        st.info("Type a Russian word to see what is known about it.")
+        st.info("Type a Russian word, or click a row in the Explorer tab.")
         return
 
     from pymorphy3 import MorphAnalyzer

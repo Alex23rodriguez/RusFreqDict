@@ -9,15 +9,16 @@ dependencies = [
     "polars>=1.36.1",
     "pymorphy3>=2.0.6",
     "pymorphy3-dicts-ru>=2.0.6",
+    # The dashboard is mounted inside the API process (see main.py), so
+    # streamlit is a runtime dependency, not a development one.
+    "streamlit>=1.40",
     "uvicorn>=0.40.0",
 ]
 
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
-    "plotly>=6.0",
     "pytest>=8.0.0",
-    "streamlit>=1.40",
 ]
 
 [tool.pytest.ini_options]
