@@ -45,6 +45,7 @@ from pathlib import Path
 import polars as pl
 from pymorphy3 import MorphAnalyzer
 
+import enrich
 import sources
 from sources import is_russian_word
 
@@ -615,6 +616,28 @@ def build(force_download: bool = False) -> pl.DataFrame:
     del lemma_list
     del kaikki_pos
 
+    # --- etymological enrichment --------------------------------------------
+    # Cognates, roots, derivations, related words and example sentences,
+    # pulled from the Wiktionary etymology templates.
+    _log("enriching with etymologies")
+    enrichment = enrich.build_enrichment(
+        paths["kaikki"],
+        set(pos_frame.get_column("lemma").to_list()),
+        DATA_DIR / "cache" / "enrichment.parquet",
+    )
+    _log(f"enrichment ready ({time.time() - started:.0f}s)")
+
+    # Side tables for the morphology tab: suffix/prefix/root families and
+    # the inverted base -> derived relation.
+    enrich.build_side_tables(enrichment, DATA_DIR / "cache")
+    _log(f"families built ({time.time() - started:.0f}s)")
+
+    # The enrichment itself is written to its own asset file. It holds the
+    # list-valued columns -- cognates, examples, related words -- which
+    # would otherwise bloat the main table by ~50 MB per million rows.
+    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    enrichment.write_parquet(ASSETS_DIR / "enrichment.parquet")
+
     _log("merging")
     # --- merge --------------------------------------------------------------
     # `coalesce=True` merges the join key into a single "lemma" column. A
@@ -657,6 +680,30 @@ def build(force_download: bool = False) -> pl.DataFrame:
     frame = frame.join(pos_frame, on="lemma", how="left", coalesce=True).with_columns(
         pl.col("pos").fill_null("other"),
         pl.col("is_function_word").fill_null(False),
+    )
+
+    # The etymological enrichment is kept in its own table rather than
+    # joined onto the full 1.4M rows. The list-valued columns (cognates,
+    # examples, related words) add ~50 MB per million rows, which was
+    # enough to push the build into the OOM killer on an 8 GB machine --
+    # and the enrichment only covers the top slice anyway.
+    #
+    # The two flat flags are copied onto the main table so that filtering
+    # the browse slice by cognate does not need a join.
+    enrichment_flags = enrichment.select(
+        "lemma",
+        "is_cognate",
+        "cognate_en", "cognate_es", "cognate_fr", "cognate_de", "cognate_it",
+    )
+    frame = frame.join(
+        enrichment_flags, on="lemma", how="left", coalesce=True
+    ).with_columns(
+        pl.col("is_cognate").fill_null(False),
+        pl.col("cognate_en").fill_null(False),
+        pl.col("cognate_es").fill_null(False),
+        pl.col("cognate_fr").fill_null(False),
+        pl.col("cognate_de").fill_null(False),
+        pl.col("cognate_it").fill_null(False),
     )
 
     frame = frame.with_columns(
@@ -730,6 +777,10 @@ def build(force_download: bool = False) -> pl.DataFrame:
         ).sort(["blend_score", "lemma"], descending=[False, False])
         frame = frame.drop("blend_score")
 
+    # The Anki flag is populated by a later hookup that reads the user's
+    # Anki collection; until then every word is unmarked.
+    frame = frame.with_columns(pl.lit(False).alias("in_anki"))
+
     # `rank` is assigned last so it reflects the final ordering.
     frame = frame.with_row_index("rank", offset=1).with_columns(
         pl.col("rank").cast(pl.Int64)
@@ -747,6 +798,9 @@ def build(force_download: bool = False) -> pl.DataFrame:
         "rank_wiktionary", "pos_wiktionary",
         "gloss_en", "ipa", "audio",
         "syllables", "length", "is_function_word",
+        "is_cognate",
+        "cognate_en", "cognate_es", "cognate_fr", "cognate_de", "cognate_it",
+        "in_anki",
     ]
     return frame.select(ordered)
 

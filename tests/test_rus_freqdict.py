@@ -201,6 +201,9 @@ def test_built_parquet_schema():
         "rank_wiktionary", "pos_wiktionary",
         "gloss_en", "ipa", "audio",
         "syllables", "length", "is_function_word",
+        "is_cognate",
+        "cognate_en", "cognate_es", "cognate_fr", "cognate_de", "cognate_it",
+        "in_anki",
     }
     assert set(frame.columns) == expected
     assert frame.height > 10_000

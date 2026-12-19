@@ -1,0 +1,147 @@
+"""Query helpers for the dashboard.
+
+Each function takes a frame and returns the filtered/sorted result, so the
+same logic can be unit-tested without Streamlit in the loop.
+"""
+
+from __future__ import annotations
+
+import polars as pl
+
+# Part-of-speech labels, in a sensible display order.
+POS_ORDER = [
+    "noun",
+    "verb",
+    "adjective",
+    "adverb",
+    "adverb",
+    "pronoun",
+    "particle",
+    "preposition",
+    "conjunction",
+    "numeral",
+    "determiner",
+    "predicate",
+    "proper_noun",
+    "interjection",
+    "other",
+]
+
+COGNATE_LANGS = ["en", "es", "fr", "de", "it"]
+
+COGNATE_LANG_NAMES = {
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+}
+
+
+def filter_browse(
+    frame: pl.DataFrame,
+    pos: list[str] | None = None,
+    cognate_langs: list[str] | None = None,
+    min_docs: int = 0,
+    max_syllables: int | None = None,
+    min_ipm: float = 0.0,
+    only_content: bool = False,
+    only_anki: bool = False,
+    not_anki: bool = False,
+    search: str = "",
+) -> pl.DataFrame:
+    """Apply every active filter to the browse frame."""
+    if pos:
+        frame = frame.filter(pl.col("pos").is_in(pos))
+    if cognate_langs:
+        frame = frame.filter(pl.col("is_cognate"))
+        for lang in cognate_langs:
+            frame = frame.filter(pl.col(f"cognate_{lang}"))
+    if min_docs:
+        frame = frame.filter(pl.col("doc_freq") >= min_docs)
+    if max_syllables:
+        frame = frame.filter(pl.col("syllables") <= max_syllables)
+    if min_ipm:
+        frame = frame.filter(pl.col("ipm") >= min_ipm)
+    if only_content:
+        frame = frame.filter(~pl.col("is_function_word"))
+    if only_anki:
+        frame = frame.filter(pl.col("in_anki"))
+    elif not_anki:
+        frame = frame.filter(~pl.col("in_anki"))
+    if search:
+        needle = search.strip().lower()
+        if needle:
+            frame = frame.filter(
+                pl.col("lemma").str.contains(needle, literal=True)
+                | pl.col("gloss_en").str.contains(needle, literal=True)
+            )
+    return frame
+
+
+def sort_browse(
+    frame: pl.DataFrame, column: str = "rank", descending: bool = False
+) -> pl.DataFrame:
+    """Sort by a column, with the lemma as a stable tiebreaker."""
+    if column not in frame.columns:
+        column = "rank"
+    return frame.sort(
+        [column, "lemma"], descending=[descending, False], nulls_last=True
+    )
+
+
+def family_members(
+    families: pl.DataFrame, kind: str, name: str
+) -> list[str]:
+    """The lemmas belonging to a family."""
+    rows = families.filter(
+        (pl.col("kind") == kind) & (pl.col("family") == name)
+    )
+    if rows.height == 0:
+        return []
+    return rows.get_column("members").to_list()[0]
+
+
+def derived_from(bases: pl.DataFrame, base: str) -> list[dict]:
+    """The words derived from a base word, with the affix used."""
+    rows = bases.filter(pl.col("base_key") == base.strip().lower())
+    return [
+        {"derived": row["derived"], "morpheme": row["morpheme"]}
+        for row in rows.select("derived", "morpheme").iter_rows(named=True)
+    ]
+
+
+def cognate_rows(cognates: list[dict]) -> list[dict]:
+    """Cognate entries, with the language name filled in."""
+    out = []
+    for entry in cognates or []:
+        lang = entry.get("lang")
+        out.append(
+            {
+                "lang": lang,
+                "lang_name": COGNATE_LANG_NAMES.get(lang, lang or ""),
+                "word": entry.get("word", ""),
+                "gloss": entry.get("gloss", ""),
+            }
+        )
+    return out
+
+
+def corpus_breakdown(row: dict) -> list[dict]:
+    """The per-corpus counts for a word, largest first.
+
+    This is the "why does this word rank here" breakdown: a word can be
+    common in Wikipedia but absent from subtitles, and vice versa.
+    """
+    fields = [
+        ("Wikipedia", "freq_wikipedia"),
+        ("Subtitles", "freq_opensub"),
+        ("Podcast", "freq_podcast"),
+        ("Children's lit.", "freq_pushkin"),
+    ]
+    rows = []
+    for label, field in fields:
+        value = row.get(field)
+        rows.append({"source": label, "count": float(value or 0)})
+    rows.sort(key=lambda r: -r["count"])
+    return rows

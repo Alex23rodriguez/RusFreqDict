@@ -15,3 +15,6 @@ data/raw/
 
 # Intermediate build caches (re-created by `uv run build.py`)
 data/cache/
+
+# Anki word list (produced by anki_hooks.py)
+data/anki_words.txt

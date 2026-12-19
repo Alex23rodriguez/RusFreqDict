@@ -15,7 +15,9 @@ dependencies = [
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
+    "plotly>=6.0",
     "pytest>=8.0.0",
+    "streamlit>=1.40",
 ]
 
 [tool.pytest.ini_options]
