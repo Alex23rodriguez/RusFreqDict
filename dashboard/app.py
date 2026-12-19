@@ -455,31 +455,17 @@ def tab_weights() -> None:
     )
 
     table = get_table()
-    frame = table.select(
-        "lemma", "pos", "ipm", "cd_score", "doc_freq", "rank", "cd_rank",
-        "gloss_en", "is_cognate",
-    ).with_columns(
-        (
-            pl.col("freq_pushkin") * settings["pushkin"]
-            + pl.col("freq_wikipedia") * settings["wikipedia"]
-            + pl.col("freq_opensub") * settings["opensub"]
-            + pl.col("freq_podcast") * settings["podcast"]
-        ).alias("weighted_ipm")
+    frame = queries.rerank(
+        table,
+        weights={
+            "pushkin": settings["pushkin"],
+            "wikipedia": settings["wikipedia"],
+            "opensub": settings["opensub"],
+            "podcast": settings["podcast"],
+        },
+        ranking=settings["ranking"],
+        cd_weight=settings["cd_weight"],
     )
-
-    if settings["ranking"] == "frequency":
-        frame = frame.sort("weighted_ipm", descending=True)
-    elif settings["ranking"] == "cd":
-        frame = frame.sort("cd_score", descending=True)
-    else:
-        frame = frame.with_columns(
-            (
-                pl.col("rank").cast(pl.Float64) * (1 - settings["cd_weight"])
-                + pl.col("cd_rank").cast(pl.Float64) * settings["cd_weight"]
-            ).alias("blend")
-        ).sort("blend")
-
-    frame = frame.with_row_index("new_rank", offset=1)
 
     top = frame.head(100)
     st.dataframe(
@@ -532,16 +518,16 @@ def main() -> None:
         st.error(str(error))
         st.stop()
 
-    tab_explorer, tab_word, tab_morph, tab_weights = st.tabs(
+    explorer, word, morph, weights = st.tabs(
         ["Explorer", "Word", "Morphology", "Weights"]
     )
-    with tab_explorer:
+    with explorer:
         tab_explorer()
-    with tab_word:
+    with word:
         tab_word()
-    with tab_morph:
+    with morph:
         tab_morphology()
-    with tab_weights:
+    with weights:
         tab_weights()
 
 

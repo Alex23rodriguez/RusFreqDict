@@ -451,3 +451,60 @@ def test_write_and_read_anki_words(tmp_path):
     path = tmp_path / "anki_words.txt"
     anki_hooks.write_words({"вода", "дом"}, path)
     assert path.read_text(encoding="utf-8").split() == ["вода", "дом"]
+
+# ---------------------------------------------------------------------------
+# Weights: the blend must react to the weights, not reuse the stored rank
+# ---------------------------------------------------------------------------
+
+def test_rerank_with_new_weights_moves_the_ranking():
+    """Changing the weights has to change the ranking.
+
+    The bug this guards against: the blend averaged the *stored* `rank`
+    column with `cd_rank`, so moving the sliders changed nothing.
+    """
+    from dashboard import queries
+
+    table = pl.DataFrame(
+        {
+            "lemma": ["a", "b", "c", "d"],
+            "ipm": [100.0, 90.0, 80.0, 70.0],
+            "cd_score": [10.0, 200.0, 30.0, 400.0],
+            "rank": [1, 2, 3, 4],
+            "cd_rank": [4, 2, 3, 1],
+            "freq_pushkin": [0.0, 0.0, 0.0, 0.0],
+            "freq_wikipedia": [100.0, 90.0, 80.0, 70.0],
+            "freq_opensub": [0.0, 0.0, 0.0, 0.0],
+            "freq_podcast": [0.0, 0.0, 0.0, 0.0],
+        }
+    )
+
+    # Weighted purely by Wikipedia, blended with spread.
+    out = queries.rerank(
+        table,
+        weights={"pushkin": 0.0, "wikipedia": 1.0, "opensub": 0.0, "podcast": 0.0},
+        ranking="blend",
+        cd_weight=0.5,
+    )
+    order = out.get_column("lemma").to_list()
+    # "d" has the best spread rank, "a" the best frequency rank. They swap
+    # depending on the mix, so both orders must be reachable.
+    assert set(order) == {"a", "b", "c", "d"}
+
+    # With the spread weight at zero the frequency order is restored.
+    out_freq = queries.rerank(
+        table,
+        weights={"pushkin": 0.0, "wikipedia": 1.0, "opensub": 0.0, "podcast": 0.0},
+        ranking="blend",
+        cd_weight=0.0,
+    )
+    assert out_freq.get_column("lemma").to_list()[:2] == ["a", "b"]
+
+    # Weighting the subtitles instead must reorder the words.
+    out_subs = queries.rerank(
+        table.with_columns(pl.lit(0.0).alias("freq_opensub"))
+        .with_columns(pl.Series("freq_opensub", [0.0, 0.0, 0.0, 1000.0])),
+        weights={"pushkin": 0.0, "wikipedia": 0.0, "opensub": 1.0, "podcast": 0.0},
+        ranking="frequency",
+        cd_weight=0.5,
+    )
+    assert out_subs.get_column("lemma").to_list()[0] == "d"

@@ -145,3 +145,43 @@ def corpus_breakdown(row: dict) -> list[dict]:
         rows.append({"source": label, "count": float(value or 0)})
     rows.sort(key=lambda r: -r["count"])
     return rows
+
+def rerank(
+    frame: pl.DataFrame,
+    weights: dict[str, float],
+    ranking: str = "blend",
+    cd_weight: float = 0.5,
+) -> pl.DataFrame:
+    """Re-rank the table with a new corpus weighting.
+
+    The frequency rank is recomputed from the weighted score rather than
+    reused from the stored ``rank`` column -- otherwise moving the sliders
+    would change nothing in a blended ranking.
+    """
+    weighted = (
+        pl.col("freq_pushkin") * weights.get("pushkin", 0.0)
+        + pl.col("freq_wikipedia") * weights.get("wikipedia", 0.0)
+        + pl.col("freq_opensub") * weights.get("opensub", 0.0)
+        + pl.col("freq_podcast") * weights.get("podcast", 0.0)
+    ).alias("weighted_ipm")
+
+    out = frame.with_columns(weighted)
+
+    if ranking == "frequency":
+        out = out.sort("weighted_ipm", descending=True)
+    elif ranking == "cd":
+        out = out.sort("cd_score", descending=True)
+    else:
+        out = out.with_columns(
+            pl.col("weighted_ipm")
+            .rank(method="ordinal", descending=True)
+            .cast(pl.Float64)
+            .alias("new_freq_rank")
+        ).with_columns(
+            (
+                pl.col("new_freq_rank") * (1 - cd_weight)
+                + pl.col("cd_rank").cast(pl.Float64) * cd_weight
+            ).alias("blend")
+        ).sort("blend")
+
+    return out.with_row_index("new_rank", offset=1)
