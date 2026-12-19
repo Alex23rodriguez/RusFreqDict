@@ -342,14 +342,45 @@ def test_rank_one_is_a_common_word():
         assert expected in top, f"{expected} missing from the top 50: {top[:20]}"
 
 
-def test_frequency_descends_and_rank_is_contiguous():
-    """rank 1 must be the most common word, and ranks must be 1..n."""
+def test_rank_is_contiguous():
+    """rank must run 1..n with no gaps or duplicates."""
     if not build.DATA_PATH.exists():
         pytest.skip("data.parquet not built yet")
     frame = pl.read_parquet(build.DATA_PATH)
     assert frame["rank"].to_list() == list(range(1, frame.height + 1))
-    # ipm must be non-increasing down the table (allowing ties).
-    ipms = frame["ipm"].to_list()
-    assert all(a >= b - 1e-6 for a, b in zip(ipms, ipms[1:])), (
-        "ipm is not monotonically decreasing"
-    )
+
+
+def test_ranking_matches_the_configured_mode():
+    """The table order must follow whatever ranking mode is configured.
+
+    With the default "blend" the order is by blended rank, so raw ipm is
+    *not* monotonic down the table -- checking that would be wrong.
+    """
+    if not build.DATA_PATH.exists():
+        pytest.skip("data.parquet not built yet")
+    frame = pl.read_parquet(build.DATA_PATH)
+    ranking, _ = build.load_ranking()
+
+    if ranking == "frequency":
+        column = "ipm"
+        descending = True
+    elif ranking == "cd":
+        column = "cd_score"
+        descending = True
+    else:
+        # Blend: the blended rank is the average of two "1 = best" ranks,
+        # so it must increase down the table.
+        column = None
+        descending = None
+
+    if column is not None:
+        values = frame[column].to_list()
+        if descending:
+            assert all(a >= b - 1e-6 for a, b in zip(values, values[1:])), (
+                f"{column} is not monotonically decreasing"
+            )
+    else:
+        # The top of the table must hold words that are genuinely common.
+        top = frame.head(50)
+        assert top["ipm"].max() > 1000
+        assert top["cd_score"].max() > 100

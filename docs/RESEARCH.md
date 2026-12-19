@@ -174,3 +174,50 @@ also relies on:
    document, take the square root, then sum across documents. A word
    appearing 16 times in one film scores 4; a word appearing 4 times in
    4 films also scores 4; 4 times in 4 films scores 8.
+
+
+## The Russian With Max podcast
+
+`https://www.russianwithmax.com` -- a Russian-language podcast for learners,
+388 episodes, native and unscripted. Fetched through the site's WordPress
+REST API (`/wp-json/wp/v2/posts`), which exposes every episode.
+
+**The transcripts are paywalled.** The visible text per episode is a preview
+of roughly 1,300 Cyrillic characters; the rest sits behind a paid
+membership (`pmpro-has-access` on the page). The RSS feed carries the same
+truncated preview. So this source contributes about 45k words of very
+on-register native Russian rather than a full corpus -- still worth having
+as a tie-breaker, but not a primary source.
+
+The YouTube channel (`UCklUqFEcJqFnWKEBozw5p4g`) has the same episodes, and
+YouTube's auto-captions would give the full transcript, but YouTube
+bot-blocks both the innertube API and yt-dlp from this machine
+("Sign in to confirm you're not a bot").
+
+## What was tried and rejected
+
+| Idea | Outcome |
+|---|---|
+| Genre-tagged subtitle corpus | Not possible. OpenSubtitles' API and download pages are bot-walled; the per-year metadata dumps are 404. The OPUS paths carry `year/movieid`, and the IMDb suggestion API fuzzy-matches those numbers to the wrong films. |
+| Netflix-derived frequency list | Real for it/fr/es/pt/ja (`joshdavham/multilingual-frequency-lists` on HuggingFace, ~1 GB of Netflix subtitles, AGPL). No Russian -- the underlying scrape was never published. |
+| SubIMDB | "Everyday spoken language", 38,102 subtitles with IMDb ids. English only. |
+| Extracting film titles from Russian dub credits and matching to IMDb | Works mechanically (Russian dub titles are in CAPS) but only recovers ~14% of files, because Russian dub titles vary wildly and many films never got a Russian title in IMDb. |
+
+## Weighting, final
+
+```
+ipm = 0.10 * pushkin + 0.25 * wikipedia + 0.50 * opensub + 0.15 * podcast
+```
+
+Subtitles lead: the only large source of spoken dialogue. The podcast is
+next: native and unscripted, where subtitles are translationese. Wikipedia
+supplies the written register and sanity-checks words that only appear in
+sloppy subtitles. DetCorpus pulls in literary vocabulary Wikipedia
+under-represents.
+
+## Ranking
+
+Frequency alone rewards words that are loud in one place. The default
+ranking blends it with contextual diversity -- the number of distinct films a
+word appears in -- so a word spread across 26,000 films outranks one shouted
+5,000 times in a single film. See `config.toml` for the mode switch.
