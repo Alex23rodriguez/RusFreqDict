@@ -295,12 +295,19 @@ def load_kaikki(path: Path, cache_path: Path | None = None) -> pl.DataFrame:
             )
     frame = pl.DataFrame(rows)
     # A lemma can have several POS entries; keep the first (noun is listed
-    # before verb for most nouns) and merge the glosses.
+    # before verb for most nouns) and merge the glosses. Empty glosses are
+    # dropped first, otherwise a filtered-out sense leaves a stray separator.
+    frame = frame.with_columns(
+        pl.when(pl.col("gloss_en").str.strip_chars() == "")
+        .then(pl.lit(None))
+        .otherwise(pl.col("gloss_en"))
+        .alias("gloss_en")
+    )
     result = (
         frame.group_by("lemma")
         .agg(
             pl.col("pos_kaikki").first().alias("pos_kaikki"),
-            pl.col("gloss_en").str.join(" | ").alias("gloss_en"),
+            pl.col("gloss_en").drop_nulls().str.join(" | ").alias("gloss_en"),
             pl.col("ipa").first().alias("ipa"),
             pl.col("audio").first().alias("audio"),
         )
