@@ -82,12 +82,36 @@ def apply_anki_flags(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def apply_known_flags(frame: pl.DataFrame) -> pl.DataFrame:
+    """Mark the words the user has ticked off as known.
+
+    The state lives in its own SQLite store, so it is read fresh on every
+    rerun rather than baked into the cached table.
+    """
+    known = data.load_known_words()
+    if not known:
+        return frame.with_columns(pl.lit(False).alias("known"))
+    return frame.with_columns(
+        pl.col("lemma").is_in(list(known)).alias("known")
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 
 def sidebar() -> dict:
-    """The filter sidebar, shared by the Explorer tab."""
+    """The filter sidebar, shared by the Explorer and Known tabs.
+
+    Streamlit renders every tab on every rerun, so calling this twice in a
+    run would create two widgets with the same key and raise. The filters
+    are therefore built once per run and cached in session_state, and the
+    second caller gets the same dictionary.
+    """
+    cached = st.session_state.get("_filters")
+    if cached is not None:
+        return cached
+
     st.sidebar.header("Filters")
 
     filters: dict = {}
@@ -140,12 +164,23 @@ def sidebar() -> dict:
     else:
         filters["anki"] = "All"
 
+    known = data.load_known_words()
+    if known:
+        filters["known"] = st.sidebar.radio(
+            "Known", ["All", "Known", "Not known"],
+            key="known", horizontal=True,
+        )
+    else:
+        filters["known"] = "All"
+
+    st.session_state["_filters"] = filters
     return filters
 
 
 def filtered(filters: dict) -> pl.DataFrame:
     """Run the sidebar filters over the browse slice."""
     frame = apply_anki_flags(get_browse())
+    frame = apply_known_flags(frame)
     frame = queries.filter_browse(
         frame,
         pos=filters["pos"] or None,
@@ -155,6 +190,8 @@ def filtered(filters: dict) -> pl.DataFrame:
         only_content=filters["only_content"],
         only_anki=filters["anki"] == "Only added",
         not_anki=filters["anki"] == "Not added",
+        only_known=filters.get("known") == "Known",
+        not_known=filters.get("known") == "Not known",
         search=filters["search"],
     )
     return frame
@@ -209,7 +246,7 @@ def tab_explorer() -> None:
     st.dataframe(
         frame.select(
             "lemma", "pos", "rank", "ipm", "doc_freq", "syllables",
-            "gloss_en", "cognate", "in_anki",
+            "gloss_en", "cognate", "in_anki", "known",
         ),
         width="stretch",
         height=520,
@@ -230,6 +267,10 @@ def tab_explorer() -> None:
                      "en, es, fr, de, it.",
             ),
             "in_anki": st.column_config.CheckboxColumn("In Anki"),
+            "known": st.column_config.CheckboxColumn(
+                "Known",
+                help="Tick a word off as you learn it. Saved immediately.",
+            ),
         },
     )
 
@@ -241,6 +282,88 @@ def tab_explorer() -> None:
     if chosen:
         st.session_state["selected_word"] = chosen
         st.caption(f"**{chosen}** selected — open the **Word** tab for the details.")
+
+
+def tab_known() -> None:
+    """Let the user tick words off as known.
+
+    This is a separate tab rather than a widget below the Explorer table
+    because st.data_editor -- the only editable table Streamlit has -- does
+    not support row selection, so it cannot replace the Explorer table
+    without breaking the row click that feeds the Word tab. Putting the
+    editor in its own tab keeps both working.
+
+    The tick box shown in the Explorer table is a read-only view of the
+    stored state; this tab is where the state is written.
+    """
+    st.subheader("Known")
+
+    filters = sidebar()
+    frame = filtered(filters)
+    frame = queries.sort_browse(frame, "rank", False)
+
+    if frame.height == 0:
+        st.caption("No words match the filters.")
+        return
+
+    # The editor works on a bounded slice: a data_editor over 20,000 rows
+    # is unusable in the browser, and the words worth ticking are the
+    # common ones near the top.
+    EDIT_LIMIT = 300
+    shown = frame.head(EDIT_LIMIT)
+    if frame.height > EDIT_LIMIT:
+        st.caption(
+            f"Showing the first {EDIT_LIMIT:,} of {frame.height:,} matching words. "
+            "Narrow the filters to reach the rest."
+        )
+
+    edited = st.data_editor(
+        shown.select("lemma", "known").to_pandas(),
+        disabled=["lemma"],
+        hide_index=True,
+        key="known_editor",
+        column_config={
+            "lemma": st.column_config.TextColumn("Word", width="medium"),
+            "known": st.column_config.CheckboxColumn(
+                "Known", help="Tick a word off as you learn it."
+            ),
+        },
+    )
+
+    _save_known_edits(shown, edited)
+
+
+def _save_known_edits(frame: pl.DataFrame, edited) -> None:
+    """Persist the ticks made in the editor.
+
+    The editor returns the full edited frame, so the difference against the
+    stored state is what has to be written -- comparing row by row keeps
+    the writes to the words that actually changed.
+    """
+    from dashboard.known import KnownStore
+
+    if edited is None or not hasattr(edited, "columns"):
+        return
+
+    wanted = dict(
+        zip(edited["lemma"].tolist(), edited["known"].tolist())
+    )
+    current = KnownStore().all()
+
+    added = [lemma for lemma, value in wanted.items() if value and lemma not in current]
+    removed = [lemma for lemma, value in wanted.items() if not value and lemma in current]
+
+    if not added and not removed:
+        return
+
+    store = KnownStore()
+    store.set(added, known=True)
+    store.set(removed, known=False)
+    st.session_state.pop("known_editor", None)
+    st.toast(
+        f"Marked {len(added)} known"
+        + (f", unmarked {len(removed)}" if removed else "")
+    )
 
 
 def _selected_word(frame: pl.DataFrame) -> str | None:
@@ -584,13 +707,21 @@ def main() -> None:
         st.error(str(error))
         st.stop()
 
-    explorer, word, morph, weights = st.tabs(
-        ["Explorer", "Word", "Morphology", "Weights"]
+    # The filter sidebar is built once per run and shared by the tabs that
+    # use it (see sidebar()). The cache has to be cleared at the start of
+    # every run, otherwise it would hold the values from the previous run
+    # and a changed widget would have no effect.
+    st.session_state.pop("_filters", None)
+
+    explorer, word, known, morph, weights = st.tabs(
+        ["Explorer", "Word", "Known", "Morphology", "Weights"]
     )
     with explorer:
         tab_explorer()
     with word:
         tab_word()
+    with known:
+        tab_known()
     with morph:
         tab_morphology()
     with weights:

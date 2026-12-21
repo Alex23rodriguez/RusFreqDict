@@ -38,6 +38,7 @@ BROWSE_COLUMNS = [
     "gloss_en",
     "is_cognate",
     "in_anki",
+    "known",
 ]
 
 # Columns the word-insights panel shows.
@@ -80,6 +81,13 @@ def load_table() -> pl.DataFrame:
             f"{DATA_PATH} not found -- run `uv run python build.py` first"
         )
     return pl.read_parquet(DATA_PATH)
+
+
+def load_known_words() -> set[str]:
+    """The lemmas the user has marked as known in the dashboard."""
+    from dashboard.known import KnownStore
+
+    return KnownStore().all()
 
 
 def load_browse(size: int = BROWSE_SIZE) -> pl.DataFrame:

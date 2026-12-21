@@ -817,6 +817,11 @@ def build(force_download: bool = False) -> pl.DataFrame:
     # Anki collection; until then every word is unmarked.
     frame = frame.with_columns(pl.lit(False).alias("in_anki"))
 
+    # The "known" flag is the user's own progress, toggled in the dashboard.
+    # It lives in its own SQLite store (see dashboard/known.py), so the
+    # column here is only the default: every word starts as not known.
+    frame = frame.with_columns(pl.lit(False).alias("known"))
+
     # `rank` is assigned last so it reflects the final ordering.
     frame = frame.with_row_index("rank", offset=1).with_columns(
         pl.col("rank").cast(pl.Int64)
@@ -838,6 +843,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
         "is_cognate",
         "cognate_en", "cognate_es", "cognate_fr", "cognate_de", "cognate_it",
         "in_anki",
+        "known",
     ]
     return frame.select(ordered)
 

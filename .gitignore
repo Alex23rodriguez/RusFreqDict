@@ -18,3 +18,8 @@ data/cache/
 
 # Anki word list (produced by anki_hooks.py)
 data/anki_words.txt
+
+# The user's own "known" progress (written by the dashboard)
+data/known_words.db
+data/known_words.db-wal
+data/known_words.db-shm

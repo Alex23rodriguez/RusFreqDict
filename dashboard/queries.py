@@ -48,6 +48,8 @@ def filter_browse(
     only_content: bool = False,
     only_anki: bool = False,
     not_anki: bool = False,
+    only_known: bool = False,
+    not_known: bool = False,
     search: str = "",
 ) -> pl.DataFrame:
     """Apply every active filter to the browse frame."""
@@ -69,6 +71,10 @@ def filter_browse(
         frame = frame.filter(pl.col("in_anki"))
     elif not_anki:
         frame = frame.filter(~pl.col("in_anki"))
+    if only_known:
+        frame = frame.filter(pl.col("known"))
+    elif not_known:
+        frame = frame.filter(~pl.col("known"))
     if search:
         needle = search.strip().lower()
         if needle:

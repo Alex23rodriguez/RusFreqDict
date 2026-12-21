@@ -56,10 +56,10 @@ def test_app_loads_without_error(app: AppTest):
     assert "Russian Frequency Dictionary" in app.title[0].value
 
 
-def test_all_four_tabs_are_present(app: AppTest):
-    assert len(app.tabs) == 4
+def test_all_tabs_are_present(app: AppTest):
+    assert len(app.tabs) == 5
     labels = [tab.label for tab in app.tabs]
-    assert labels == ["Explorer", "Word", "Morphology", "Weights"]
+    assert labels == ["Explorer", "Word", "Known", "Morphology", "Weights"]
 
 
 def test_explorer_shows_the_browse_slice(app: AppTest):
@@ -214,11 +214,26 @@ def test_weights_button_reranks():
     assert "Applied:" in texts(at)
 
 
+def _weights_table(at: AppTest):
+    """The Weights tab's ranking table.
+
+    AppTest flattens every tab into one element list, so at.dataframe[N] is
+    positional: adding a tab shifts the indices and a test that hard-codes
+    one silently reads a different table. This finds the table by the
+    columns only the Weights tab has.
+    """
+    for frame in at.dataframe:
+        columns = set(frame.value.columns)
+        if "weighted_ipm" in columns:
+            return frame
+    raise AssertionError("the Weights table was not found")
+
+
 def test_weights_change_the_ranking():
     """Moving the sliders has to change the order."""
     at = run()
     at.button(key="apply_weights").click().run()
-    before = at.dataframe[2].value["lemma"].to_list()[:20]
+    before = _weights_table(at).value["lemma"].to_list()[:20]
 
     # Weight the subtitles alone.
     at.slider(key="w_pushkin").set_value(0.0).run()
@@ -227,15 +242,31 @@ def test_weights_change_the_ranking():
     at.slider(key="w_subs").set_value(1.0).run()
     at.button(key="apply_weights").click().run()
     assert not at.exception
-    after = at.dataframe[2].value["lemma"].to_list()[:20]
+    after = _weights_table(at).value["lemma"].to_list()[:20]
 
     assert before != after, "the ranking did not change when the weights did"
 
 
-def test_anki_flag_defaults_to_false():
+def test_anki_flag_matches_the_word_list():
+    """The flag must reflect data/anki_words.txt, whatever that file holds.
+
+    The list is produced by anki_hooks.py and is gitignored, so it exists
+    only on a machine where the hookup has been run. The contract is that
+    the flag agrees with the file -- not that it is always empty.
+    """
+    from dashboard import data
+
     at = run()
     frame = at.dataframe[0].value
-    assert frame["in_anki"].sum() == 0
+
+    marked = data.load_anki_words()
+    if not marked:
+        assert frame["in_anki"].sum() == 0
+        return
+
+    expected = set(frame.loc[frame["in_anki"], "lemma"])
+    assert expected, "the word list is not empty but nothing is flagged"
+    assert expected <= marked, "a flagged word is not in the word list"
 
 # ---------------------------------------------------------------------------
 # Click-to-select: a row click in the Explorer fills the Word tab
@@ -286,3 +317,75 @@ def test_no_selection_leaves_the_word_tab_empty():
     at = run()
     assert at.text_input(key="word_query").value == ""
     assert "Type a Russian word" in texts(at)
+
+
+# ---------------------------------------------------------------------------
+# The Known tab: ticking a word has to survive a rerun
+# ---------------------------------------------------------------------------
+
+def _known_store(tmp_path, monkeypatch):
+    """Point the store at a temporary database, so the test does not touch the
+    real one."""
+    from dashboard import known
+
+    monkeypatch.setattr(known, "DB_PATH", tmp_path / "known.db")
+    return known.KnownStore()
+
+
+def test_ticking_a_word_persists(tmp_path, monkeypatch):
+    """Ticking a word in the Known tab has to survive a rerun."""
+    store = _known_store(tmp_path, monkeypatch)
+
+    at = run()
+    editor = at.get("data_editor")[0]
+    lemmas = editor.value["lemma"].to_list()
+    assert lemmas, "the Known editor is empty"
+
+    at.session_state["known_editor"] = {
+        "edited_rows": {0: {"known": True}, 1: {"known": True}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    at.run()
+    assert not at.exception
+
+    assert store.count() == 2
+    assert set(store.all()) == {lemmas[0], lemmas[1]}
+
+    # The tick has to show up in the Explorer table as well.
+    at.run()
+    explorer = at.dataframe[0].value
+    marked = set(explorer.loc[explorer["known"], "lemma"])
+    assert {lemmas[0], lemmas[1]} <= marked
+
+
+def test_unticking_a_word_removes_it(tmp_path, monkeypatch):
+    store = _known_store(tmp_path, monkeypatch)
+    store.set(["вода", "дом"], known=True)
+
+    at = run()
+    at.session_state["known_editor"] = {
+        "edited_rows": {},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    at.run()
+
+    # Tick everything the editor shows, then untick the first row.
+    editor = at.get("data_editor")[0]
+    lemmas = editor.value["lemma"].to_list()
+    at.session_state["known_editor"] = {
+        "edited_rows": {0: {"known": True}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    at.run()
+    assert store.count() >= 1
+
+    at.session_state["known_editor"] = {
+        "edited_rows": {0: {"known": False}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    at.run()
+    assert lemmas[0] not in store.all()

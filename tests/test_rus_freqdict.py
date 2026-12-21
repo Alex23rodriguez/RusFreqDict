@@ -205,6 +205,7 @@ def test_built_parquet_schema():
         "is_cognate",
         "cognate_en", "cognate_es", "cognate_fr", "cognate_de", "cognate_it",
         "in_anki",
+        "known",
     }
     assert set(frame.columns) == expected
     assert frame.height > 10_000

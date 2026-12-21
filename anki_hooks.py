@@ -40,6 +40,11 @@ WHERE d.name = ?
 # if that is absent.
 WORD_FIELD = "Word"
 
+# Anki stores nested deck names with a unit separator; the GUI shows "::".
+# The database keeps the raw separator, so a deck named "Lang::Russian" is
+# stored as "Lang\x1fRussian".
+DECK_SEPARATOR = "\x1f"
+
 
 def strip_html(text: str) -> str:
     """Remove the HTML Anki stores in note fields."""
@@ -63,6 +68,34 @@ def normalise(word: str) -> str:
     )
 
 
+def _deck_names(connection: sqlite3.Connection) -> dict[int, str]:
+    """Deck id -> display name, with the raw separator turned into "::"."""
+    cursor = connection.cursor()
+    cursor.execute("SELECT id, name FROM decks")
+    return {
+        did: name.replace(DECK_SEPARATOR, "::")
+        for did, name in cursor.fetchall()
+    }
+
+
+def _field_names(connection: sqlite3.Connection) -> dict[int, list[str]]:
+    """Note type id -> field names, in the order the values appear in `flds`.
+
+    `notes.flds` stores the fields joined by a unit separator, so the index of
+    a field within a note is its position in this list -- which is the `ord`
+    column, not the row order.
+    """
+    cursor = connection.cursor()
+    cursor.execute("SELECT ntid, ord, name FROM fields")
+    fields: dict[int, list[tuple[int, str]]] = {}
+    for ntid, ord_, name in cursor.fetchall():
+        fields.setdefault(ntid, []).append((ord_, name))
+    return {
+        ntid: [name for _, name in sorted(entries, key=lambda e: e[0])]
+        for ntid, entries in fields.items()
+    }
+
+
 def words_from_collection(
     collection: Path, deck: str | None = None
 ) -> set[str]:
@@ -74,17 +107,8 @@ def words_from_collection(
     try:
         cursor = connection.cursor()
 
-        # Which field holds the word? Look at the notetypes.
-        cursor.execute("SELECT id, name FROM notetypes")
-        notetypes = {row[0]: row[1] for row in cursor.fetchall()}
-
-        cursor.execute("SELECT id, ntid FROM fields")
-        fields: dict[int, list[str]] = {}
-        for fid, ntid in cursor.fetchall():
-            fields.setdefault(ntid, []).append(fid)
-
-        cursor.execute("SELECT id, name FROM decks")
-        decks = {row[0]: row[1] for row in cursor.fetchall()}
+        fields = _field_names(connection)
+        decks = _deck_names(connection)
 
         if deck:
             target = {did for did, name in decks.items() if name == deck}

@@ -81,6 +81,31 @@ def get_data() -> pl.DataFrame:
     return data
 
 
+def get_known_words() -> set[str]:
+    """The lemmas the user has marked as known in the dashboard.
+
+    The state lives in its own SQLite store, not in the parquet, so it is
+    read per request rather than baked into the cached table.
+    """
+    from dashboard.known import KnownStore
+
+    return KnownStore().all()
+
+
+def with_known_flags(frame: pl.DataFrame) -> pl.DataFrame:
+    """Overlay the stored "known" state onto the table.
+
+    The parquet carries the column as a default of False; the real state is
+    the user's, and it changes as they tick words off.
+    """
+    known = get_known_words()
+    if not known:
+        return frame.with_columns(pl.lit(False).alias("known"))
+    return frame.with_columns(
+        pl.col("lemma").is_in(list(known)).alias("known")
+    )
+
+
 def _records(frame: pl.DataFrame) -> list[dict]:
     """Convert a frame to JSON-safe dicts (no NaN, no polars scalars)."""
     out = []
@@ -110,7 +135,7 @@ def get_freq(
     Inflected forms are accepted: ``делаю`` resolves to the ``делать``
     entry, because the table is keyed on dictionary forms.
     """
-    frame = get_data()
+    frame = with_known_flags(get_data())
     wanted = [normalise(w) for w in words.split() if w.strip()]
     if not wanted:
         return JSONResponse([])
@@ -127,6 +152,8 @@ def get_freq(
             "ipa",
             "syllables",
             "is_function_word",
+            "in_anki",
+            "known",
         )
         .sort("rank")
     )
@@ -139,11 +166,12 @@ def get_top(
     pos: str | None = Query(None, description="Filter by part of speech"),
 ) -> JSONResponse:
     """Return the most common words, optionally filtered by part of speech."""
-    frame = get_data()
+    frame = with_known_flags(get_data())
     if pos:
         frame = frame.filter(pl.col("pos") == pos.lower())
     result = frame.head(limit).select(
-        "lemma", "pos", "freq", "ipm", "rank", "gloss_en", "syllables"
+        "lemma", "pos", "freq", "ipm", "rank", "gloss_en", "syllables",
+        "in_anki", "known",
     )
     return JSONResponse(_records(result))
 
@@ -158,7 +186,7 @@ def search(
     The needle is matched against the dictionary form, so an inflected
     query still finds the right entry.
     """
-    frame = get_data()
+    frame = with_known_flags(get_data())
     needle = normalise(q)
     if not needle:
         return JSONResponse([])
@@ -166,7 +194,8 @@ def search(
         frame.filter(pl.col("lemma").str.contains(needle, literal=True))
         .head(limit)
         .select(
-            "lemma", "pos", "freq", "ipm", "rank", "gloss_en", "syllables"
+            "lemma", "pos", "freq", "ipm", "rank", "gloss_en", "syllables",
+            "in_anki", "known",
         )
         .sort("rank")
     )
