@@ -1,4 +1,16 @@
-"""The final frequency resolver for the deck.
+"""The final frequency resolver for a deck PACKAGE.
+
+USE resolve_server_freq.py INSTEAD FOR A LIVE COLLECTION.
+
+This script resolves against a deck package. That is the right tool for
+a package you are preparing, but it is the wrong tool for a collection
+that is already live: the user may have deleted notes on their phone
+since the package was exported, and resolving against the package would
+produce values for notes that no longer exist -- and applying them
+would resurrect them.
+
+For a live collection, pull the server's copy (scripts/pull_server_state.py
+in the anki-self-hosted-server skill) and resolve against that word list.
 
 THE RULES
 
