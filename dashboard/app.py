@@ -67,7 +67,9 @@ def get_morphemes() -> pl.DataFrame:
     return data.load_morphemes()
 
 
-@st.cache_data(show_spinner=False)
+# The list is refreshed on a timer (scripts/sync_anki_words.py), so it must not
+# be cached for the life of the process.
+@st.cache_data(show_spinner=False, ttl=60)
 def get_anki_words() -> frozenset[str]:
     return frozenset(data.load_anki_words())
 

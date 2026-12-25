@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the RusFreqDict Anki word list every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

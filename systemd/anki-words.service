@@ -1,0 +1,7 @@
+[Unit]
+Description=Copy the Anki deck's word list to the RusFreqDict dashboard
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Documents/RusFreqDict
+ExecStart=/usr/bin/python3 scripts/sync_anki_words.py

@@ -382,6 +382,19 @@ def test_normalise_strips_case_and_stress():
     assert anki_hooks.normalise("  ДОМ  ") == "дом"
 
 
+def test_normalise_keeps_short_i_and_yo():
+    """й and ё are letters, not a letter plus a stress mark."""
+    import unicodedata
+
+    import anki_hooks
+
+    assert anki_hooks.normalise("Но́вый") == "новый"
+    assert anki_hooks.normalise("щёки") == "щёки"
+    # The same words typed with separate combining marks.
+    assert anki_hooks.normalise(unicodedata.normalize("NFD", "новый")) == "новый"
+    assert anki_hooks.normalise(unicodedata.normalize("NFD", "щёки")) == "щёки"
+
+
 def test_words_from_collection(tmp_path):
     """Read the words out of a synthetic Anki collection."""
     import sqlite3

@@ -45,6 +45,9 @@ WORD_FIELD = "Word"
 # stored as "Lang\x1fRussian".
 DECK_SEPARATOR = "\x1f"
 
+# Combining grave (secondary stress) and acute (primary stress).
+STRESS_MARKS = {"\u0300", "\u0301"}
+
 
 def strip_html(text: str) -> str:
     """Remove the HTML Anki stores in note fields."""
@@ -60,11 +63,14 @@ def normalise(word: str) -> str:
 
     Anki decks often store the word with a stress mark or in upper case;
     the frequency table's lemmas are lower-case and unaccented.
+
+    Only stress marks are removed. ``й`` and ``ё`` also decompose into a
+    letter plus a combining mark, but they are letters in their own right and
+    the table keeps them, so stripping every mark would break those words.
     """
-    word = word.strip().lower()
-    return "".join(
-        ch for ch in unicodedata.normalize("NFD", word)
-        if not unicodedata.combining(ch)
+    decomposed = unicodedata.normalize("NFD", word.strip().lower())
+    return unicodedata.normalize(
+        "NFC", "".join(ch for ch in decomposed if ch not in STRESS_MARKS)
     )
 
 
@@ -152,7 +158,10 @@ def words_from_collection(
 def write_words(words: set[str], path: Path = OUTPUT_PATH) -> Path:
     """Write the word list for the dashboard to read."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(sorted(words)) + "\n", encoding="utf-8")
+    # Replace the file in one step, so the dashboard never reads half a list.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(sorted(words)) + "\n", encoding="utf-8")
+    tmp.replace(path)
     return path
 
 

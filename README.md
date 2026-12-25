@@ -63,6 +63,29 @@ uv run python anki_hooks.py --collection /path/to/collection.anki2 --deck Russia
 The words are read out of the note fields, so HTML is stripped and case and
 stress marks are normalised. The file is gitignored.
 
+On the server this happens by itself. `scripts/sync_anki_words.py` reads the
+live deck from the `ankihd` container (see the AnkiServer repo) and rewrites the
+list if it changed; a systemd user timer runs it every 6 hours. Run it by hand
+after changing the deck:
+
+```sh
+python3 scripts/sync_anki_words.py
+```
+
+It is one-way, deck to dashboard. If Anki is unreachable, returns no words or
+returns less than half the previous list, it exits with an error and keeps the
+old list (`--force` skips the last check). The dashboard rereads the file
+within a minute.
+
+To install the timer:
+
+```sh
+cp systemd/anki-words.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now anki-words.timer
+journalctl --user -u anki-words      # what it did
+```
+
 ## Data sources
 
 | Source | What it gives | Size | Licence |
