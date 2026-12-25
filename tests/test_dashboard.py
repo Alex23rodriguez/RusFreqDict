@@ -239,6 +239,13 @@ def test_filter_by_search_matches_russian_and_english(sample_table):
     assert out.get_column("lemma").to_list() == ["окно"]
 
 
+def test_filter_by_starting_rank(sample_table):
+    ranks = sorted(sample_table["rank"].to_list())
+    out = queries.filter_browse(sample_table, min_rank=ranks[2])
+    assert sorted(out["rank"].to_list()) == ranks[2:]
+    assert queries.filter_browse(sample_table, min_rank=1).height == sample_table.height
+
+
 def test_filter_by_anki(sample_table):
     out = queries.filter_browse(sample_table, only_anki=True)
     assert out.get_column("lemma").to_list() == ["вода"]

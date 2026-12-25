@@ -125,6 +125,13 @@ def sidebar() -> dict:
         help="Matches the Russian lemma or the English gloss.",
     )
 
+    filters["min_rank"] = int(st.sidebar.number_input(
+        "Start from rank", min_value=1, max_value=data.BROWSE_SIZE, value=1,
+        step=100, key="min_rank",
+        help="Skip the more common words. 1 is the most common word, so "
+             "5000 hides the 4,999 words above it.",
+    ))
+
     all_pos = sorted(get_browse()["pos"].unique().to_list())
     filters["pos"] = st.sidebar.multiselect(
         "Part of speech", all_pos, key="pos", default=[]
@@ -188,6 +195,7 @@ def filtered(filters: dict) -> pl.DataFrame:
         pos=filters["pos"] or None,
         cognate_langs=filters["cognate_lang_codes"] or None,
         min_docs=filters["min_docs"],
+        min_rank=filters["min_rank"],
         max_syllables=filters["max_syllables"],
         only_content=filters["only_content"],
         only_anki=filters["anki"] == "Only added",

@@ -103,6 +103,20 @@ def test_search_matches_the_english_gloss():
     assert "вода" in set(at.dataframe[0].value["lemma"])
 
 
+def test_start_from_rank_applies_to_explorer_and_known():
+    at = run()
+    at.number_input(key="min_rank").set_value(5000).run()
+    assert not at.exception
+    explorer = at.dataframe[0].value
+    assert explorer["rank"].iloc[0] == 5000
+    assert explorer["rank"].min() == 5000
+    assert explorer.shape[0] == 15_001
+    # The Known tab lists the same words, from the same starting point.
+    known = [d.value for d in at.dataframe if list(d.value.columns) == ["lemma", "known"]]
+    assert known, "the Known table was not rendered"
+    assert known[0]["lemma"].iloc[0] == explorer["lemma"].iloc[0]
+
+
 def test_cognate_filter_narrows_the_result():
     at = run()
     at.multiselect(key="cognate_langs").set_value(["English"]).run()

@@ -51,6 +51,7 @@ def filter_browse(
     only_known: bool = False,
     not_known: bool = False,
     search: str = "",
+    min_rank: int = 1,
 ) -> pl.DataFrame:
     """Apply every active filter to the browse frame."""
     if pos:
@@ -59,6 +60,8 @@ def filter_browse(
         frame = frame.filter(pl.col("is_cognate"))
         for lang in cognate_langs:
             frame = frame.filter(pl.col(f"cognate_{lang}"))
+    if min_rank > 1:
+        frame = frame.filter(pl.col("rank") >= min_rank)
     if min_docs:
         frame = frame.filter(pl.col("doc_freq") >= min_docs)
     if max_syllables:

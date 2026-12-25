@@ -30,7 +30,7 @@ forms — `делаю`, `делал` and `делать` all find `делать`.
 Four tabs, built with Streamlit.
 
 **Explorer** — the top 20,000 words, filterable by part of speech, cognate
-language, syllable count, how many films the word appears in, and whether it
+language, starting rank, syllable count, how many films the word appears in, and whether it
 is already in Anki. Sortable by any column. The cognate column names the
 languages (`en de`, `en es fr de it`).
 
