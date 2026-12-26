@@ -20,6 +20,10 @@ pytest.importorskip("streamlit.testing.v1")
 
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
+from dashboard import data  # noqa: E402
+
+NO_ROWS = {"added_rows": [], "deleted_rows": []}
+
 APP_PATH = str(Path(__file__).resolve().parent.parent / "dashboard" / "app.py")
 
 
@@ -30,6 +34,14 @@ def run() -> AppTest:
     if at.exception:
         raise AssertionError(f"app raised on load: {at.exception[0].message}")
     return at
+
+
+def select_rows(at: AppTest, *rows: int) -> None:
+    """Select Explorer rows, the way a click in the browser does."""
+    at.session_state[at.session_state["_explorer_key"]] = {
+        "selection": {"rows": list(rows), "columns": [], "cells": []}
+    }
+    at.run()
 
 
 def texts(at: AppTest) -> str:
@@ -64,8 +76,9 @@ def test_all_tabs_are_present(app: AppTest):
 
 def test_explorer_shows_the_browse_slice(app: AppTest):
     text = texts(app)
-    assert "20,000 words match" in text
-    assert "20,000 in the browse slice" in text
+    size = len(app.dataframe[0].value)
+    assert f"{size:,} words match" in text
+    assert f"of {size:,} in the top 5,000 of at least one source" in text
 
 
 def test_dataframe_has_the_expected_columns(app: AppTest):
@@ -77,22 +90,21 @@ def test_dataframe_has_the_expected_columns(app: AppTest):
 
 
 def test_explorer_shows_every_matching_row(app: AppTest):
-    """The whole 20,000 must be browsable, not just the first page."""
+    """The whole list must be browsable, not just the first page."""
     frame = app.dataframe[0].value
-    assert frame.shape[0] == 20_000
+    assert frame.shape[0] == data.load_browse().height
 
 
 # ---------------------------------------------------------------------------
 # Filters
 # ---------------------------------------------------------------------------
 
-def test_search_filter_narrows_the_result():
+def test_search_filter_narrows_the_result(app: AppTest):
     at = run()
     at.text_input(key="search").set_value("вода").run()
     assert not at.exception
-    assert "20,000 words match" not in texts(at)
     frame = at.dataframe[0].value
-    assert frame.shape[0] < 20_000
+    assert frame.shape[0] < len(app.dataframe[0].value)
     assert "вода" in set(frame["lemma"])
 
 
@@ -108,9 +120,9 @@ def test_start_from_rank_applies_to_explorer_and_known():
     at.number_input(key="min_rank").set_value(5000).run()
     assert not at.exception
     explorer = at.dataframe[0].value
-    assert explorer["rank"].iloc[0] == 5000
-    assert explorer["rank"].min() == 5000
-    assert explorer.shape[0] == 15_001
+    everything = data.load_browse()["rank"]
+    assert explorer["rank"].is_monotonic_increasing
+    assert explorer["rank"].tolist() == everything.filter(everything >= 5000).to_list()
     # The Known tab lists the same words, from the same starting point.
     known = [d.value for d in at.dataframe if list(d.value.columns) == ["lemma", "known"]]
     assert known, "the Known table was not rendered"
@@ -121,8 +133,6 @@ def test_cognate_filter_narrows_the_result():
     at = run()
     at.multiselect(key="cognate_langs").set_value(["English"]).run()
     assert not at.exception
-    text = texts(at)
-    assert "20,000 words match" not in text
     frame = at.dataframe[0].value
     assert frame.shape[0] > 0
     # The cognate column names the languages; with English selected every
@@ -134,7 +144,6 @@ def test_pos_filter_narrows_the_result():
     at = run()
     at.multiselect(key="pos").set_value(["noun"]).run()
     assert not at.exception
-    assert "20,000 words match" not in texts(at)
     frame = at.dataframe[0].value
     assert set(frame["pos"]) == {"noun"}
 
@@ -297,10 +306,7 @@ def test_clicking_a_row_fills_the_word_tab():
 
     # Simulate the click the browser sends: the dataframe's widget state
     # gets a row index.
-    at.session_state["explorer_table"] = {
-        "selection": {"rows": [1], "columns": [], "cells": []}
-    }
-    at.run()
+    select_rows(at, 1)
 
     # The Explorer should now name the selected word.
     text = texts(at)
@@ -313,10 +319,7 @@ def test_clicking_a_row_fills_the_word_tab():
 def test_the_selected_word_reaches_the_word_tab():
     """The Word tab shows the details of the clicked word."""
     at = run()
-    at.session_state["explorer_table"] = {
-        "selection": {"rows": [0], "columns": [], "cells": []}
-    }
-    at.run()
+    select_rows(at, 0)
 
     query = at.text_input(key="word_query").value
     assert query, "the word input was not filled from the selection"
@@ -346,60 +349,108 @@ def _known_store(tmp_path, monkeypatch):
     return known.KnownStore()
 
 
-def test_ticking_a_word_persists(tmp_path, monkeypatch):
-    """Ticking a word in the Known tab has to survive a rerun."""
+def test_marking_selected_rows(tmp_path, monkeypatch):
+    """The Explorer buttons mark every selected word, and can undo it."""
     store = _known_store(tmp_path, monkeypatch)
-
     at = run()
-    editor = at.get("data_editor")[0]
-    lemmas = editor.value["lemma"].to_list()
-    assert lemmas, "the Known editor is empty"
+    assert at.button(key="mark_known").disabled
 
-    at.session_state["known_editor"] = {
-        "edited_rows": {0: {"known": True}, 1: {"known": True}},
-        "added_rows": [],
-        "deleted_rows": [],
-    }
-    at.run()
+    select_rows(at, 0, 2)
+    lemmas = at.dataframe[0].value["lemma"]
+    picked = {lemmas.iloc[0], lemmas.iloc[2]}
+    at.button(key="mark_known").click().run()
     assert not at.exception
+    assert store.all() == picked
+    # Visible in the table straight away.
+    table = at.dataframe[0].value
+    assert set(table.loc[table["known"], "lemma"]) == picked
 
-    assert store.count() == 2
-    assert set(store.all()) == {lemmas[0], lemmas[1]}
-
-    # The tick has to show up in the Explorer table as well.
-    at.run()
-    explorer = at.dataframe[0].value
-    marked = set(explorer.loc[explorer["known"], "lemma"])
-    assert {lemmas[0], lemmas[1]} <= marked
+    select_rows(at, 0)
+    at.button(key="mark_not_known").click().run()
+    assert store.all() == {lemmas.iloc[2]}
 
 
-def test_unticking_a_word_removes_it(tmp_path, monkeypatch):
+def test_marking_does_not_slide_onto_the_next_word(tmp_path, monkeypatch):
+    """Under "Not known" a marked row leaves the table; the selection must not
+    move to the word that takes its place."""
     store = _known_store(tmp_path, monkeypatch)
-    store.set(["вода", "дом"], known=True)
+    at = run()
+    at.radio(key="known").set_value("Not known").run()
+    first = at.dataframe[0].value["lemma"].iloc[0]
+    select_rows(at, 0)
+    at.button(key="mark_known").click().run()
+    assert first not in set(at.dataframe[0].value["lemma"])
+    assert at.button(key="mark_known").disabled
+    assert store.all() == {first}
+
+
+def test_changing_a_filter_clears_the_selection(tmp_path, monkeypatch):
+    _known_store(tmp_path, monkeypatch)
+    at = run()
+    select_rows(at, 0)
+    assert not at.button(key="mark_known").disabled
+    at.number_input(key="min_rank").set_value(500).run()
+    assert at.button(key="mark_known").disabled
+
+
+def test_word_tab_toggle(tmp_path, monkeypatch):
+    store = _known_store(tmp_path, monkeypatch)
+    at = run()
+    at.text_input(key="word_query").set_value("вода").run()
+    assert at.toggle(key="word_known_вода").value is False
+    at.toggle(key="word_known_вода").set_value(True).run()
+    assert not at.exception
+    assert store.all() == {"вода"}
+    assert at.toggle(key="word_known_вода").value is True
+
+    # A change made elsewhere has to show up in the toggle.
+    store.set(["вода"], known=False)
+    at.run()
+    assert at.toggle(key="word_known_вода").value is False
+
+
+def test_typing_a_word_overrides_the_selected_row(tmp_path, monkeypatch):
+    _known_store(tmp_path, monkeypatch)
+    at = run()
+    select_rows(at, 0)
+    at.text_input(key="word_query").set_value("вода").run()
+    assert at.text_input(key="word_query").value == "вода"
+
+
+def test_known_editor_saves_and_undoes(tmp_path, monkeypatch):
+    """Streamlit drops an edit that is put back, rather than reporting it."""
+    from dashboard import app
+
+    store = _known_store(tmp_path, monkeypatch)
+    store.set(["дом"], known=True)
+    state = {}
+    monkeypatch.setattr(app.st, "session_state", state)
+
+    def report(rows):
+        state["editor"] = {"edited_rows": rows, **NO_ROWS}
+        app._save_known_edits("editor", ["вода", "лес", "дом"], [False, False, True])
+        return store.all()
+
+    assert report({0: {"known": True}}) == {"вода", "дом"}
+    assert report({0: {"known": True}, 2: {"known": False}}) == {"вода"}
+    assert report({2: {"known": False}}) == set()
+    assert report({}) == {"дом"}
+
+
+def test_known_editor_keeps_its_rows_while_ticking(tmp_path, monkeypatch):
+    """The editor's rows change with the filters, not with every tick."""
+    store = _known_store(tmp_path, monkeypatch)
+
+    def editor(at):
+        return [d.value for d in at.dataframe
+                if list(d.value.columns) == ["lemma", "known"]][0]["lemma"].to_list()
 
     at = run()
-    at.session_state["known_editor"] = {
-        "edited_rows": {},
-        "added_rows": [],
-        "deleted_rows": [],
-    }
+    at.radio(key="known").set_value("Not known").run()
+    before = editor(at)
+    store.set([before[0]], known=True)
     at.run()
-
-    # Tick everything the editor shows, then untick the first row.
-    editor = at.get("data_editor")[0]
-    lemmas = editor.value["lemma"].to_list()
-    at.session_state["known_editor"] = {
-        "edited_rows": {0: {"known": True}},
-        "added_rows": [],
-        "deleted_rows": [],
-    }
-    at.run()
-    assert store.count() >= 1
-
-    at.session_state["known_editor"] = {
-        "edited_rows": {0: {"known": False}},
-        "added_rows": [],
-        "deleted_rows": [],
-    }
-    at.run()
-    assert lemmas[0] not in store.all()
+    assert editor(at) == before
+    at.radio(key="known").set_value("All").run()
+    at.radio(key="known").set_value("Not known").run()
+    assert before[0] not in editor(at)

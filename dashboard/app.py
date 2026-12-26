@@ -6,7 +6,7 @@ Run with:
 
 Four tabs:
 
-* **Explorer** -- browse the top 20,000 words by frequency, filter and sort
+* **Explorer** -- browse the top 5,000 words of every source, filter and sort
 * **Word** -- everything known about one word
 * **Morphology** -- suffix, prefix and root families
 * **Weights** -- try different corpus weightings and see the ranking change
@@ -15,6 +15,7 @@ Four tabs:
 from __future__ import annotations
 
 import sys
+import zlib
 from pathlib import Path
 
 import polars as pl
@@ -42,7 +43,7 @@ def get_table() -> pl.DataFrame:
 
 @st.cache_resource(show_spinner="Loading the browse slice...")
 def get_browse() -> pl.DataFrame:
-    """The top 20,000 words."""
+    """The words in the top 5,000 of at least one source."""
     return data.load_browse()
 
 
@@ -126,7 +127,8 @@ def sidebar() -> dict:
     )
 
     filters["min_rank"] = int(st.sidebar.number_input(
-        "Start from rank", min_value=1, max_value=data.BROWSE_SIZE, value=1,
+        "Start from rank", min_value=1,
+        max_value=int(get_browse()["rank"].max()), value=1,
         step=100, key="min_rank",
         help="Skip the more common words. 1 is the most common word, so "
              "5000 hides the 4,999 words above it.",
@@ -173,14 +175,10 @@ def sidebar() -> dict:
     else:
         filters["anki"] = "All"
 
-    known = data.load_known_words()
-    if known:
-        filters["known"] = st.sidebar.radio(
-            "Known", ["All", "Known", "Not known"],
-            key="known", horizontal=True,
-        )
-    else:
-        filters["known"] = "All"
+    filters["known"] = st.sidebar.radio(
+        "Known", ["All", "Known", "Not known"],
+        key="known", horizontal=True,
+    )
 
     st.session_state["_filters"] = filters
     return filters
@@ -205,6 +203,57 @@ def filtered(filters: dict) -> pl.DataFrame:
         search=filters["search"],
     )
     return frame
+
+
+# ---------------------------------------------------------------------------
+# Marking words as known
+#
+# Everything here runs in widget callbacks, which Streamlit calls before the
+# rerun, so every tab already shows the new state. Callbacks are given words,
+# never row numbers: marking a word can remove it from the filtered list, and
+# a remembered row number would then point at its neighbour.
+# ---------------------------------------------------------------------------
+
+def _set_known(lemmas: list[str], known: bool) -> None:
+    from dashboard.known import KnownStore
+
+    KnownStore().set(lemmas, known=known)
+    # The Known tab edits a snapshot; have it take a fresh one.
+    st.session_state.pop("_known_snapshot", None)
+    _reset_explorer_selection()
+    what = lemmas[0] if len(lemmas) == 1 else f"{len(lemmas)} words"
+    st.toast(f"{what}: {'known' if known else 'not known'}")
+
+
+def _reset_explorer_selection() -> None:
+    """Deselect the Explorer rows if marking words removes rows from it.
+
+    The selection is by row, so it would slide onto other words. A new widget
+    key starts with nothing selected.
+    """
+    if st.session_state.get("known", "All") != "All":
+        st.session_state["_explorer_version"] = (
+            st.session_state.get("_explorer_version", 0) + 1
+        )
+
+
+def _known_buttons(lemmas: list[str]) -> None:
+    """Buttons that mark the words selected in the Explorer."""
+    left, right, note = st.columns([1, 1, 3], vertical_alignment="center")
+    left.button(
+        "Mark as known", key="mark_known", disabled=not lemmas,
+        on_click=_set_known, args=(lemmas, True), width="stretch",
+    )
+    right.button(
+        "Mark as not known", key="mark_not_known", disabled=not lemmas,
+        on_click=_set_known, args=(lemmas, False), width="stretch",
+    )
+    if not lemmas:
+        note.caption("Select one or more rows to mark them.")
+    elif len(lemmas) == 1:
+        note.caption(f"**{lemmas[0]}** selected. The **Word** tab has the details.")
+    else:
+        note.caption(f"{len(lemmas)} words selected.")
 
 
 # ---------------------------------------------------------------------------
@@ -243,14 +292,23 @@ def tab_explorer() -> None:
 
     st.caption(
         f"{frame.height:,} words match "
-        f"(of {data.BROWSE_SIZE:,} in the browse slice)"
+        f"(of {get_browse().height:,} in the top {data.TOP_PER_SOURCE:,} "
+        "of at least one source)"
     )
 
     # The cognate column names the languages rather than showing five
     # separate checkboxes, so it stays readable in the table.
     frame = queries.cognate_label(frame)
 
-    # Clicking a row fills the Word tab with it. Streamlit's dataframe
+    # The selection is by row, so it only means something for these exact rows:
+    # changing a filter or the order has to clear it.
+    view = zlib.crc32(repr((sorted(filters.items()), sort_column, descending)).encode())
+    table_key = f"explorer_{st.session_state.get('_explorer_version', 0)}_{view}"
+    st.session_state["_explorer_key"] = table_key
+    selected = _selected_words(frame, table_key)
+    _known_buttons(selected)
+
+    # Selecting a row fills the Word tab with it. Streamlit's dataframe
     # needs `on_select="rerun"` for a row selection to be reported at all;
     # without it the table is read-only.
     st.dataframe(
@@ -261,8 +319,8 @@ def tab_explorer() -> None:
         width="stretch",
         height=520,
         on_select="rerun",
-        selection_mode="single-row",
-        key="explorer_table",
+        selection_mode="multi-row",
+        key=table_key,
         column_config={
             "lemma": st.column_config.TextColumn("Word", width="small"),
             "pos": st.column_config.TextColumn("POS", width="small"),
@@ -279,19 +337,20 @@ def tab_explorer() -> None:
             "in_anki": st.column_config.CheckboxColumn("In Anki"),
             "known": st.column_config.CheckboxColumn(
                 "Known",
-                help="Tick a word off as you learn it. Saved immediately.",
+                help="Select rows and use the buttons above to change this.",
             ),
         },
     )
 
-    # A row click writes the word into the shared session state, which the
+    # A selected row writes the word into the shared session state, which the
     # Word tab then picks up. The Word tab lives in a different tab of the
     # same page, so the two communicate through session_state rather than
     # through a return value.
-    chosen = _selected_word(frame)
-    if chosen:
-        st.session_state["selected_word"] = chosen
-        st.caption(f"**{chosen}** selected — open the **Word** tab for the details.")
+    # Only a new selection counts, so that a word typed there is not replaced.
+    if selected != st.session_state.get("_last_selected"):
+        st.session_state["_last_selected"] = selected
+        if len(selected) == 1:
+            st.session_state["selected_word"] = selected[0]
 
 
 def tab_known() -> None:
@@ -303,20 +362,32 @@ def tab_known() -> None:
     without breaking the row click that feeds the Word tab. Putting the
     editor in its own tab keeps both working.
 
-    The tick box shown in the Explorer table is a read-only view of the
-    stored state; this tab is where the state is written.
+    The editor is given a snapshot of the list that only changes when the
+    filters do. Its ticks are stored by row, so rows must not move under it;
+    this also keeps the scroll position, and leaves a word you just ticked in
+    view under the "Not known" filter in case it was a mistake.
     """
     st.subheader("Known")
 
     filters = sidebar()
-    frame = filtered(filters)
-    frame = queries.sort_browse(frame, "rank", False)
+    signature = repr(sorted(filters.items()))
+    snapshot = st.session_state.get("_known_snapshot")
+    if snapshot is None or snapshot["signature"] != signature:
+        version = st.session_state.get("_known_version", 0) + 1
+        st.session_state["_known_version"] = version
+        snapshot = {
+            "signature": signature,
+            "key": f"known_editor_{version}",
+            "frame": queries.sort_browse(filtered(filters), "rank", False),
+        }
+        st.session_state["_known_snapshot"] = snapshot
+    frame = snapshot["frame"]
 
     if frame.height == 0:
         st.caption("No words match the filters.")
         return
 
-    # The editor works on a bounded slice: a data_editor over 20,000 rows
+    # The editor works on a bounded slice: a data_editor over every row
     # is unusable in the browser, and the words worth ticking are the
     # common ones near the top.
     EDIT_LIMIT = 300
@@ -324,14 +395,20 @@ def tab_known() -> None:
     if frame.height > EDIT_LIMIT:
         st.caption(
             f"Showing the first {EDIT_LIMIT:,} of {frame.height:,} matching words. "
-            "Narrow the filters to reach the rest."
+            "Use **Start from rank** or the other filters to reach the rest."
         )
 
-    edited = st.data_editor(
+    st.data_editor(
         shown.select("lemma", "known").to_pandas(),
         disabled=["lemma"],
         hide_index=True,
-        key="known_editor",
+        key=snapshot["key"],
+        on_change=_save_known_edits,
+        args=(
+            snapshot["key"],
+            shown.get_column("lemma").to_list(),
+            shown.get_column("known").to_list(),
+        ),
         column_config={
             "lemma": st.column_config.TextColumn("Word", width="medium"),
             "known": st.column_config.CheckboxColumn(
@@ -340,68 +417,54 @@ def tab_known() -> None:
         },
     )
 
-    _save_known_edits(shown, edited)
 
+def _save_known_edits(key: str, lemmas: list[str], original: list[bool]) -> None:
+    """Save the ticks made in the Known tab.
 
-def _save_known_edits(frame: pl.DataFrame, edited) -> None:
-    """Persist the ticks made in the editor.
-
-    The editor returns the full edited frame, so the difference against the
-    stored state is what has to be written -- comparing row by row keeps
-    the writes to the words that actually changed.
+    ``lemmas`` and ``original`` are the rows the editor was created with. It
+    reports every row that differs from them, so a row that was edited and then
+    put back is simply missing from the report. Those rows are found by
+    comparing with the previous report.
     """
     from dashboard.known import KnownStore
 
-    if edited is None or not hasattr(edited, "columns"):
-        return
-
-    wanted = dict(
-        zip(edited["lemma"].tolist(), edited["known"].tolist())
-    )
-    current = KnownStore().all()
-
-    added = [lemma for lemma, value in wanted.items() if value and lemma not in current]
-    removed = [lemma for lemma, value in wanted.items() if not value and lemma in current]
-
-    if not added and not removed:
-        return
+    edits = {
+        int(row): change["known"]
+        for row, change in st.session_state[key]["edited_rows"].items()
+        if change.get("known") is not None
+    }
+    previous_key = f"_{key}_edits"
+    previous = st.session_state.get(previous_key, {})
+    st.session_state[previous_key] = edits
 
     store = KnownStore()
-    store.set(added, known=True)
-    store.set(removed, known=False)
-    st.session_state.pop("known_editor", None)
-    st.toast(
-        f"Marked {len(added)} known"
-        + (f", unmarked {len(removed)}" if removed else "")
-    )
+    _reset_explorer_selection()
+    for row in edits.keys() | previous.keys():
+        known = edits.get(row, original[row])
+        if known != previous.get(row, original[row]):
+            store.set([lemmas[row]], known=known)
 
 
-def _selected_word(frame: pl.DataFrame) -> str | None:
-    """The word in the selected row, if any.
+def _selected_words(frame: pl.DataFrame, key: str) -> list[str]:
+    """The words in the selected Explorer rows.
 
-    The selection is read from the widget's session state rather than from
-    the value st.dataframe returned: the returned DataframeState is empty
-    on the run that the click triggers, because the widget state is
-    applied to the *next* rerun. The state dict is the source of truth.
-
-    The rows are indices into the frame that was passed to st.dataframe,
-    so the index has to be mapped back to a lemma.
+    Read from the widget's session state, so that the buttons above the table
+    can use it before the table itself is drawn. The rows are indices into the
+    frame that was passed to st.dataframe, so they are mapped back to lemmas.
     """
-    state = st.session_state.get("explorer_table")
-    if not isinstance(state, dict):
-        return None
-    rows = (state.get("selection") or {}).get("rows") or []
-    if not rows:
-        return None
-    index = rows[0]
-    if index is None or index >= frame.height:
-        return None
-    return str(frame.get_column("lemma")[index])
+    state = st.session_state.get(key)
+    rows = ((state or {}).get("selection") or {}).get("rows") or []
+    lemmas = frame.get_column("lemma")
+    return [str(lemmas[row]) for row in rows if row < frame.height]
 
 
 # ---------------------------------------------------------------------------
 # Tab: Word insights
 # ---------------------------------------------------------------------------
+
+def _toggle_word(lemma: str) -> None:
+    _set_known([lemma], st.session_state[f"word_known_{lemma}"])
+
 
 def tab_word() -> None:
     st.subheader("Word")
@@ -412,8 +475,8 @@ def tab_word() -> None:
     # input is keyed, so its value has to be set through session_state
     # before the widget is created -- writing to it after the fact raises
     # a StreamlitAPIException.
-    picked = st.session_state.get("selected_word")
-    if picked and st.session_state.get("word_query") != picked:
+    picked = st.session_state.pop("selected_word", None)
+    if picked:
         st.session_state["word_query"] = picked
 
     lemma = st.text_input(
@@ -451,6 +514,13 @@ def tab_word() -> None:
             f"**{row['pos']}** · per million **{row['ipm']:.1f}** · "
             f"rank **{row['rank']:,}** · "
             f"in **{int(row['doc_freq']):,}** of 26,151 films"
+        )
+        # Set on every run, since the word may have been marked in another tab.
+        toggle_key = f"word_known_{normal}"
+        st.session_state[toggle_key] = normal in data.load_known_words()
+        st.toggle(
+            "Known", key=toggle_key,
+            on_change=_toggle_word, args=(normal,),
         )
         if row.get("is_function_word"):
             st.caption("Function word — closed-class, worth learning early.")

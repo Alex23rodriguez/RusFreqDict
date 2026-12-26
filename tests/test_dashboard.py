@@ -239,6 +239,31 @@ def test_filter_by_search_matches_russian_and_english(sample_table):
     assert out.get_column("lemma").to_list() == ["окно"]
 
 
+def test_top_words_by_source():
+    """Each source contributes its own top words."""
+    from dashboard import data
+
+    zero = [0.0] * 6
+    table = pl.DataFrame({
+        "lemma": ["дом", "вода", "лес", "любить", "люблю", "Москвы"],
+        "rank": [1, 2, 3, 4, 5, 6],
+        "ipm_pushkin": [9.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        "ipm_wikipedia": [5.0, 5.0, 5.0, 0.0, 0.0, 0.0],
+        "ipm_opensub": zero,
+        "freq_podcast": [2, 0, 0, 1, 3, 1],
+        "rank_wiktionary": [None, None, 1, 9, None, None],
+    })
+    top = data.top_words_by_source(table, size=1)
+    assert top["Children's lit."] == {"дом"}
+    # A tie goes to the better overall rank.
+    assert top["Wikipedia"] == {"дом"}
+    # A source without the word contributes nothing.
+    assert top["Subtitles"] == set()
+    # Podcast forms count towards their dictionary word: 1 + 3 beats 2.
+    assert top["Podcast"] == {"любить"}
+    assert top["Wiktionary"] == {"лес"}
+
+
 def test_filter_by_starting_rank(sample_table):
     ranks = sorted(sample_table["rank"].to_list())
     out = queries.filter_browse(sample_table, min_rank=ranks[2])

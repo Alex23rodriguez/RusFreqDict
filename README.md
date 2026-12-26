@@ -27,9 +27,10 @@ forms — `делаю`, `делал` and `делать` all find `делать`.
 
 ## The dashboard
 
-Four tabs, built with Streamlit.
+Five tabs, built with Streamlit.
 
-**Explorer** — the top 20,000 words, filterable by part of speech, cognate
+**Explorer** — every word in the top 5,000 of at least one source (the four
+corpora and the Wiktionary list), filterable by part of speech, cognate
 language, starting rank, syllable count, how many films the word appears in, and whether it
 is already in Anki. Sortable by any column. The cognate column names the
 languages (`en de`, `en es fr de it`).
@@ -50,6 +51,17 @@ example sentences — comes from the Wiktionary etymology templates in the
 Kaikki extract. Over the top 20,000: 3,133 words have a cognate (167
 English, 74 German, 14 French, 8 Italian, 3 Spanish), 8,882 have an
 explicit derivation, and 6,417 have example sentences.
+
+### Marking words as known
+
+"Known" is your own checklist, separate from what is in Anki. Change it in:
+
+- **Explorer**: select one or more rows, then use the buttons above the table.
+- **Word**: the switch under the word.
+- **Known**: tick words off one by one, 300 at a time.
+
+Every change is saved at once in `data/known_words.db`, which is gitignored
+and must be on persistent storage when deployed.
 
 ### Marking what is already in Anki
 
