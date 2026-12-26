@@ -55,9 +55,7 @@ anything more general until there is a second language.
 ### Frequencies come from RusFreqDict
 
 The new site asks RusFreqDict over its API and keeps no copy of the table. The
-current `/api/freq` isn't enough: it returns only the combined score, and
-doesn't say which result belongs to which input word. It needs a new endpoint,
-for many words at once, returning for each input word:
+new `POST /api/lookup` takes many words at once and returns for each one:
 
 - the base form, meaning, overall rank and part of speech
 - **spoken:** uses per million in subtitles, number of films, podcast uses
@@ -81,6 +79,9 @@ Its API can read playlists, but the
   from another service, including but not limited to song lyrics".
 - III.13 bans analysing Spotify content, and III.14 bans scraping it or feeding
   it to an AI model. The Developer Terms also ban keeping a database of it.
+
+This applies to the user's own public playlist and own API key too, because the
+key comes with these terms.
 
 So: no Spotify API, no Spotify login and no scraping of playlist pages.
 
@@ -116,7 +117,8 @@ LRCLIB had lyrics for all 8 well-known Russian songs tried (Кино, Земфи
 counted results, so **matching the right version is still untested**: a search
 can return live versions, covers and wrong titles.
 
-LRCLIB's rules: name the app in the `User-Agent`, send one request at a time
+LRCLIB's rules: name the app in the `User-Agent` (the user approved the link
+`https://github.com/Alex23rodriguez/LyricsLangLearn`, not an email), send one request at a time
 with a 200-500 ms pause, and wait when it answers 429.
 
 ## Storage
@@ -166,7 +168,7 @@ Limits to expect:
 
 ## Order of work
 
-1. New lookup endpoint in RusFreqDict.
+1. Lookup endpoint in RusFreqDict (`POST /api/lookup`, built).
 2. New project with login, importer and lyrics matching, tried on 10-20 of the
    user's songs. Report how many were found and matched correctly.
 3. Song list and vocabulary pages.
@@ -176,11 +178,10 @@ Review with the user after steps 2 and 3.
 
 ## Open questions
 
-1. **LRCLIB** asks apps to give a project link or email. Which may we use?
-2. **DeepL key:** the user creates a free API account. The key goes in the
+1. **DeepL key:** the user creates a free API account. The key goes in the
    deployment settings, never in git or a chat.
-3. **Ask AI:** which provider and spending limit? Check current prices and data
+2. **Ask AI:** which provider and spending limit? Check current prices and data
    terms first.
-4. **Songs:** roughly how many, and are they all in Russian?
+3. **Songs:** roughly how many, and are they all in Russian?
 
 DeepL and the AI provider both receive the lyrics they are asked about.

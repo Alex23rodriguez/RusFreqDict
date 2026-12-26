@@ -5,6 +5,7 @@ Mirrors the Basque EusFreqDict API so the two projects stay interchangeable:
     GET /api/freq?words=вода дом        -> per-word frequency records
     GET /api/top?limit=50                -> the most common lemmas
     GET /api/search?q=дом                -> lemmas containing a substring
+    POST /api/lookup {"words": [...]}    -> one result per word, by source
     GET /                                -> a small HTML lookup page
 
 The parquet file is loaded once at startup; every query is a polars scan
@@ -19,6 +20,7 @@ from pathlib import Path
 import polars as pl
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 from pymorphy3 import MorphAnalyzer
 
 from spelling import everyday
@@ -160,6 +162,63 @@ def get_freq(
         .sort("rank")
     )
     return JSONResponse(_records(result))
+
+
+class LookupRequest(BaseModel):
+    words: list[str] = Field(max_length=2000)
+
+
+@app.post("/api/lookup")
+def lookup(request: LookupRequest) -> JSONResponse:
+    """Look up many words, with spoken and written frequency kept apart.
+
+    Returns one entry per input word, in the same order, so a caller can match
+    results to its text. Words that are not in the table have ``found: false``.
+
+    Rates are per million. The podcast is too small for a rate, so it is a
+    count. ``in_anki`` and ``known`` come from the live lists.
+    """
+    from dashboard.data import load_anki_words, with_base_forms
+
+    lemmas = [normalise(word) for word in request.words]
+    rows = {
+        row["lemma"]: row
+        for row in _records(
+            get_data().filter(pl.col("lemma").is_in(list(set(lemmas)))).select(
+                "lemma", "pos", "gloss_en", "ipa", "rank", "ipm",
+                "ipm_opensub", "doc_freq", "freq_podcast",
+                "ipm_wikipedia", "ipm_pushkin", "is_function_word",
+            )
+        )
+    }
+    anki = with_base_forms(load_anki_words())
+    known = get_known_words()
+
+    out = []
+    for word, lemma in zip(request.words, lemmas):
+        entry = {
+            "word": word,
+            "lemma": lemma,
+            "found": lemma in rows,
+            "in_anki": lemma in anki or word.strip().lower() in anki,
+            "known": lemma in known,
+        }
+        if row := rows.get(lemma):
+            entry |= {
+                key: row[key]
+                for key in ("pos", "gloss_en", "ipa", "rank", "ipm", "is_function_word")
+            }
+            entry["spoken"] = {
+                "subtitles_ipm": row["ipm_opensub"],
+                "films": row["doc_freq"],
+                "podcast_count": row["freq_podcast"],
+            }
+            entry["written"] = {
+                "wikipedia_ipm": row["ipm_wikipedia"],
+                "childrens_ipm": row["ipm_pushkin"],
+            }
+        out.append(entry)
+    return JSONResponse(out)
 
 
 @app.get("/api/top")
