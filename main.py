@@ -19,6 +19,7 @@ import sys
 from contextlib import asynccontextmanager
 
 import uvicorn
+from fastapi import FastAPI
 from starlette.routing import Mount
 
 from run import app as api_app
@@ -40,18 +41,15 @@ def build_app() -> object:
         async with streamlit_app.lifespan()(app):
             yield
 
-    api_app.router.lifespan_context = lifespan
-
-    # The API's own routes live under /api; the dashboard takes the root.
-    #
-    # The mount has to come *before* the API's own "/" route, because
-    # FastAPI matches routes in registration order and the lookup page's
-    # "@app.get('/')" would otherwise shadow the dashboard. Moving the
-    # route to the end of the router is the other way round; mounting
-    # first is simpler.
-    api_app.router.routes.insert(0, Mount("/", app=streamlit_app))
-
-    return api_app
+    # Routes match in order and the dashboard's mount matches every path, so
+    # the API has to come first. Its small lookup page at "/" is left out,
+    # because the dashboard takes the root.
+    app = FastAPI(lifespan=lifespan, openapi_url=None)
+    app.router.routes.extend(
+        route for route in api_app.router.routes if route.path.startswith("/api/")
+    )
+    app.router.routes.append(Mount("/", app=streamlit_app))
+    return app
 
 
 if __name__ == "__main__":
