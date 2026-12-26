@@ -27,3 +27,14 @@ SPELLINGS = {
 def everyday(lemma: str) -> str:
     """The spelling the table uses for a pymorphy dictionary form."""
     return SPELLINGS.get(lemma, lemma)
+
+
+def restore_yo(word: str, morph) -> str:
+    """The spelling with "ё" of a dictionary form from a source without that letter.
+
+    Only if there is no choice: "еще" becomes "ещё", but "небо" (sky) stays,
+    because "нёбо" (palate) is a word too.
+    """
+    forms = {everyday(p.normal_form) for p in morph.parse(word)}
+    forms = {form for form in forms if form.replace("ё", "е") == word}
+    return forms.pop() if len(forms) == 1 else word

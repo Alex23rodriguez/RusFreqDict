@@ -48,7 +48,7 @@ from pymorphy3 import MorphAnalyzer
 import enrich
 import sources
 from sources import is_russian_word
-from spelling import SPELLINGS, everyday
+from spelling import SPELLINGS, everyday, restore_yo
 
 PROJECT_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = PROJECT_DIR / "assets"
@@ -594,10 +594,13 @@ def build(force_download: bool = False) -> pl.DataFrame:
     pushkin = pl.DataFrame(sources.parse_pushkin(paths["pushkin"])).select(
         "lemma", pl.col("ipm").alias("freq_pushkin"), pl.col("abs_frequency").alias("amount_pushkin")
     )
-    pushkin = correct_spellings(pushkin)
+    morph = MorphAnalyzer()
+    # This list is the only source that never writes "ё".
+    pushkin = correct_spellings(pushkin.with_columns(
+        pl.col("lemma").map_elements(
+            lambda w: restore_yo(w, morph), return_dtype=pl.String)))
 
     # --- surface-form corpora -> lemmatised counts -------------------------
-    morph = MorphAnalyzer()
 
     wiki_pairs = sources.parse_surface_counts(paths["wikipedia"])
     sub_pairs = sources.parse_surface_counts(paths["opensub"])

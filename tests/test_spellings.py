@@ -13,6 +13,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 import build
 import correct_spellings as cs
+import restore_yo as yo
 import run
 from dashboard import data
 
@@ -65,3 +66,24 @@ def test_word_tab_finds_corrected_words():
     box.set_value("счастье").run()
     assert not at.exception
     assert any("### счастье" in m.value for m in at.markdown)
+
+
+def test_yo_is_restored_only_where_there_is_no_choice():
+    morph = MorphAnalyzer()
+    for word, want in {"еще": "ещё", "ребенок": "ребёнок", "черный": "чёрный", "небо": "небо",
+                       "перед": "перед", "дом": "дом", "ещё": "ещё"}.items():
+        assert build.restore_yo(word, morph) == want
+
+
+def test_childrens_counts_move_to_the_word_with_yo():
+    row = pl.read_parquet(build.DATA_PATH).filter(pl.col("lemma") == "дом")
+    only_books = row.with_columns(
+        pl.lit("еще").alias("lemma"), pl.lit(0.0).alias("ipm_opensub"),
+        pl.lit(0.0).alias("ipm_wikipedia"), pl.lit(0.0).alias("ipm_podcast"))
+    no_books = row.with_columns(
+        pl.lit("ещё").alias("lemma"), pl.lit(0.0).cast(row.schema["ipm_pushkin"]).alias("ipm_pushkin"))
+    after = yo.correct(pl.concat([row, only_books, no_books]), MorphAnalyzer())
+    assert set(after["lemma"]) == {"дом", "ещё"}  # nothing was left under "еще"
+    fixed = after.filter(pl.col("lemma") == "ещё")
+    assert abs(fixed["ipm"][0] - row["ipm"][0]) < 1e-6
+    assert yo.correct(after, MorphAnalyzer()).equals(after)
