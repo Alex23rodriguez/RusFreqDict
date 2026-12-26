@@ -106,9 +106,14 @@ import sqlite3
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
 
 import polars as pl
 from pymorphy3 import MorphAnalyzer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from spelling import everyday  # noqa: E402
 
 TABLE = "/home/alex/Documents/RusFreqDict/assets/data.parquet"
 RAW = "/home/alex/Documents/RusFreqDict/data/raw"
@@ -219,12 +224,12 @@ def main():
         w = n["word"]
         forms.add(w)
         for p in morph.parse(w)[:6]:
-            forms.add(p.normal_form)
+            forms.add(everyday(p.normal_form))
         for part in w.split():
             forms.add(part)
             forms |= family(morph, part)
             for p in morph.parse(part)[:6]:
-                forms.add(p.normal_form)
+                forms.add(everyday(p.normal_form))
     counts = collections.Counter()
     total_raw = 0
     with open(f"{RAW}/opensub.txt", encoding="utf-8", errors="replace") as f:
@@ -249,7 +254,7 @@ def main():
     for n in notes:
         w = n["word"]
         for p in morph.parse(w)[:6]:
-            forms_by_lemma[p.normal_form].add(w)
+            forms_by_lemma[everyday(p.normal_form)].add(w)
 
     def form_total(lemma):
         return sum(counts.get(f, 0) for f in forms_by_lemma.get(lemma, {lemma}))
@@ -289,7 +294,7 @@ def main():
         # the candidate lemmas, POS-preferred
         pos_ok, rest = [], []
         for p in morph.parse(word)[:6]:
-            lem = p.normal_form
+            lem = everyday(p.normal_form)
             if lem not in ipm_of:
                 continue
             tag = str(p.tag).split(",")[0]
@@ -388,7 +393,7 @@ def main():
                 ipm_p = None
                 parses = morph.parse(p)
                 if parses:
-                    lem = parses[0].normal_form
+                    lem = everyday(parses[0].normal_form)
                     fc = family_count(lem)
                     c = counts.get(p, 0)
                     if fc and c:

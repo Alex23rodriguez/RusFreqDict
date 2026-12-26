@@ -21,6 +21,8 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pymorphy3 import MorphAnalyzer
 
+from spelling import everyday
+
 PROJECT_DIR = Path(__file__).resolve().parent
 DATA_PATH = PROJECT_DIR / "assets" / "data.parquet"
 TEMPLATES_DIR = PROJECT_DIR / "templates"
@@ -58,7 +60,7 @@ def normalise(word: str) -> str:
         return word
     parsed = get_morph().parse(word)
     if parsed:
-        return parsed[0].normal_form
+        return everyday(parsed[0].normal_form)
     return word
 
 

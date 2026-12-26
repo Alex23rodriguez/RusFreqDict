@@ -24,6 +24,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dashboard import data, queries  # noqa: E402
+from spelling import everyday  # noqa: E402
 
 st.set_page_config(
     page_title="Russian Frequency Dictionary",
@@ -492,7 +493,7 @@ def tab_word() -> None:
 
     morph = MorphAnalyzer()
     parsed = morph.parse(lemma.strip().lower())
-    normal = parsed[0].normal_form if parsed else lemma.strip().lower()
+    normal = everyday(parsed[0].normal_form) if parsed else lemma.strip().lower()
 
     rows = table.filter(pl.col("lemma") == normal)
     if rows.height == 0:

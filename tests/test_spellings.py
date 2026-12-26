@@ -4,13 +4,16 @@ import sys
 from pathlib import Path
 
 import polars as pl
+from fastapi.testclient import TestClient
 from pymorphy3 import MorphAnalyzer
+from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 import build
 import correct_spellings as cs
+import run
 from dashboard import data
 
 
@@ -46,3 +49,19 @@ def test_table_is_corrected_once():
 
 def test_cards_mark_their_base_form():
     assert data.with_base_forms({"волосы", "лучше"}) == {"волосы", "волос", "лучше"}
+
+
+def test_api_finds_corrected_words():
+    client = TestClient(run.app)
+    for word, lemma in [("счастье", "счастье"), ("счастья", "счастье"),
+                        ("воскресенье", "воскресенье"), ("делаю", "делать")]:
+        found = client.get("/api/freq", params={"words": word}).json()
+        assert [r["lemma"] for r in found] == [lemma]
+
+
+def test_word_tab_finds_corrected_words():
+    at = AppTest.from_file(str(ROOT / "dashboard" / "app.py"), default_timeout=60).run()
+    box = next(t for t in at.text_input if "word" in t.label.lower() and t.key)
+    box.set_value("счастье").run()
+    assert not at.exception
+    assert any("### счастье" in m.value for m in at.markdown)
