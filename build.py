@@ -447,6 +447,35 @@ def load_kaikki(path: Path, cache_path: Path | None = None) -> pl.DataFrame:
     return result
 
 
+# pymorphy gives these nouns an old-fashioned "-ие" dictionary form, but people
+# write "-ье": subtitles have счастье 14,811 times and счастие 44 times.
+# Reviewed by hand. Words used in both spellings, such as проклятие, are left
+# out. "воскресение" (resurrection) is counted with "воскресенье" (Sunday),
+# which is far more common; the sources are too mixed to separate them.
+SPELLINGS = {
+    "счастие": "счастье",
+    "воскресение": "воскресенье",
+    "печение": "печенье",
+    "веселие": "веселье",
+    "несчастие": "несчастье",
+    "ожерелие": "ожерелье",
+    "ущелие": "ущелье",
+    "похмелие": "похмелье",
+    "варение": "варенье",
+    "питие": "питьё",
+    "предгорие": "предгорье",
+}
+
+
+def correct_spellings(frame: pl.DataFrame) -> pl.DataFrame:
+    """Use the everyday spelling, adding up rows that become the same word."""
+    return (
+        frame.with_columns(pl.col("lemma").replace(SPELLINGS))
+        .group_by("lemma", maintain_order=True)
+        .agg(pl.all().sum())
+    )
+
+
 def lemmatise_surface_counts(
     pairs: list[tuple[str, int]],
     morph: MorphAnalyzer,
@@ -481,7 +510,7 @@ def lemmatise_surface_counts(
             parsed = morph.parse(candidate)
             lemma = parsed[0].normal_form if parsed else candidate
             known[word] = lemma
-        lemmas.append(lemma)
+        lemmas.append(SPELLINGS.get(lemma, lemma))
         counts.append(count)
 
     if cache_path is not None:
@@ -584,6 +613,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
     pushkin = pl.DataFrame(sources.parse_pushkin(paths["pushkin"])).select(
         "lemma", pl.col("ipm").alias("freq_pushkin"), pl.col("abs_frequency").alias("amount_pushkin")
     )
+    pushkin = correct_spellings(pushkin)
 
     # --- surface-form corpora -> lemmatised counts -------------------------
     morph = MorphAnalyzer()
@@ -630,6 +660,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
         morph,
         DATA_DIR / "cache" / "contextual_diversity.parquet",
     )
+    cd = correct_spellings(cd)
     _log(f"contextual diversity ready ({time.time() - started:.0f}s)")
 
     # --- Wiktionary appendix ------------------------------------------------

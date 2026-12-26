@@ -211,6 +211,30 @@ def load_morphemes() -> pl.DataFrame:
     return pl.read_parquet(path)
 
 
+# Cards that hold another form of a word the table lists by its base form.
+# Reviewed by hand: only forms where knowing the card means knowing the base
+# word. "лучше" is not here, because it does not teach "хороший".
+ANKI_BASE_FORMS = {
+    "волосы": "волос",
+    "овощи": "овощ",
+    "туфли": "туфля",
+    "сапоги": "сапог",
+    "щёки": "щека",
+    "наушники": "наушник",
+    "кадры": "кадр",
+    "сливки": "сливка",
+    "выходные": "выходной",
+    "получается": "получаться",
+    "наличии": "наличие",
+    "готов": "готовый",
+}
+
+
+def with_base_forms(words: set[str]) -> set[str]:
+    """Add the table's base form for cards that hold another form."""
+    return words | {base for card, base in ANKI_BASE_FORMS.items() if card in words}
+
+
 def load_anki_words() -> set[str]:
     """Words already in the user's Anki collection.
 

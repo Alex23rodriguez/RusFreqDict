@@ -282,7 +282,7 @@ def test_anki_flag_matches_the_word_list():
     at = run()
     frame = at.dataframe[0].value
 
-    marked = data.load_anki_words()
+    marked = data.with_base_forms(data.load_anki_words())
     if not marked:
         assert frame["in_anki"].sum() == 0
         return

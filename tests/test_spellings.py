@@ -1,0 +1,48 @@
+"""Everyday spellings, and cards that hold another form of a word."""
+
+import sys
+from pathlib import Path
+
+import polars as pl
+from pymorphy3 import MorphAnalyzer
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
+
+import build
+import correct_spellings as cs
+from dashboard import data
+
+
+def test_build_uses_the_everyday_spelling():
+    lemmas, _ = build.lemmatise_surface_counts(
+        [("счастья", 5), ("воскресенье", 1), ("проклятье", 1)], MorphAnalyzer())
+    assert lemmas == ["счастье", "воскресенье", "проклятие"]
+
+
+def test_rows_for_the_same_word_are_added_up():
+    frame = pl.DataFrame({"lemma": ["ожерелие", "ожерелье", "дом"], "n": [3, 2, 1]})
+    got = build.correct_spellings(frame)
+    assert dict(got.rows()) == {"ожерелье": 5, "дом": 1}
+
+
+def test_table_is_corrected_once():
+    row = pl.read_parquet(build.DATA_PATH).filter(pl.col("lemma") == "дом")
+    before = pl.concat([
+        row, row.with_columns(pl.lit("ожерелие").alias("lemma")),
+        row.with_columns(pl.lit("ожерелье").alias("lemma"))])
+    extra = pl.DataFrame(
+        {"lemma": ["ожерелье"], "gloss_en": ["necklace"], "ipa": [None], "audio": [None],
+         "rank_wiktionary": [None], "pos_wiktionary": [None]})
+    after = cs.correct(before, extra)
+    fixed = after.filter(pl.col("lemma") == "ожерелье")
+    assert set(after["lemma"]) == {"дом", "ожерелье"}
+    assert fixed["freq_opensub"][0] == 2 * row["freq_opensub"][0]
+    assert abs(fixed["ipm"][0] - 2 * row["ipm"][0]) < 1e-6
+    assert fixed["gloss_en"][0] == "necklace"
+    assert after.schema == before.schema
+    assert cs.correct(after, extra).equals(after)
+
+
+def test_cards_mark_their_base_form():
+    assert data.with_base_forms({"волосы", "лучше"}) == {"волосы", "волос", "лучше"}

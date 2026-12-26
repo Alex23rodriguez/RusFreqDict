@@ -72,7 +72,7 @@ def get_morphemes() -> pl.DataFrame:
 # be cached for the life of the process.
 @st.cache_data(show_spinner=False, ttl=60)
 def get_anki_words() -> frozenset[str]:
-    return frozenset(data.load_anki_words())
+    return frozenset(data.with_base_forms(data.load_anki_words()))
 
 
 def apply_anki_flags(frame: pl.DataFrame) -> pl.DataFrame:
