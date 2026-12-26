@@ -90,15 +90,11 @@ pasted into the site. The importer could also read the playlist file from
 Spotify's account data download (Account > Privacy), if a sample confirms the
 format. New songs are added by pasting again; duplicates are skipped.
 
-### 2. The dashboard is public
+### 2. Both sites need a login
 
-`rus.alexrod.dev` opens without a login. Lyrics are copyrighted, so they must
-not be shown on an open site. A paid translation service could also be used up by
-strangers, and anyone can already change the "known" words.
-
-**The new site needs a login from its first day.** The simplest option is a
-password in the Traefik settings in Dokploy. The dashboard doesn't need one for
-this, but anyone can still change its "known" words until it gets one.
+Lyrics are copyrighted, so they must not be shown on an open site, and strangers
+could use up a translation service. Both sites ask for a password (`APP_PASSWORD`).
+The song site reads this one's `/api` inside the server, where none is needed.
 
 ## Where the data comes from
 

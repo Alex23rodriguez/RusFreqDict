@@ -15,6 +15,7 @@ way to host it inside another ASGI server.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from contextlib import asynccontextmanager
 
@@ -22,6 +23,7 @@ import uvicorn
 from fastapi import FastAPI
 from starlette.routing import Mount
 
+from auth import PasswordMiddleware
 from run import app as api_app
 
 PROJECT_DIR = __import__("pathlib").Path(__file__).resolve().parent
@@ -49,6 +51,7 @@ def build_app() -> object:
         route for route in api_app.router.routes if route.path.startswith("/api/")
     )
     app.router.routes.append(Mount("/", app=streamlit_app))
+    app.add_middleware(PasswordMiddleware, password=os.environ.get("APP_PASSWORD", ""))
     return app
 
 

@@ -52,6 +52,16 @@ Kaikki extract. Over the top 20,000: 3,133 words have a cognate (167
 English, 74 German, 14 French, 8 Italian, 3 Spanish), 8,882 have an
 explicit derivation, and 6,417 have example sentences.
 
+### Password
+
+`main.py` asks for a password on everything that comes in from the internet, the
+dashboard and `/api` alike. Set `APP_PASSWORD` in the deployment settings; any user
+name works. Without it the dashboard stays closed. A browser stays logged in for 90
+days, and changing the password logs every browser out.
+
+Services on the same server, such as LyricsLangLearn, read `/api` over the internal
+network without a password. See `auth.py`.
+
 ### Marking words as known
 
 "Known" is your own checklist, separate from what is in Anki. Change it in:
