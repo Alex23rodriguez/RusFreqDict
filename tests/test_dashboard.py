@@ -245,12 +245,12 @@ def test_top_words_by_source():
 
     zero = [0.0] * 6
     table = pl.DataFrame({
-        "lemma": ["дом", "вода", "лес", "любить", "люблю", "Москвы"],
+        "lemma": ["дом", "вода", "лес", "любить", "сказать", "москва"],
         "rank": [1, 2, 3, 4, 5, 6],
         "ipm_pushkin": [9.0, 1.0, 0.0, 0.0, 0.0, 0.0],
         "ipm_wikipedia": [5.0, 5.0, 5.0, 0.0, 0.0, 0.0],
         "ipm_opensub": zero,
-        "freq_podcast": [2, 0, 0, 1, 3, 1],
+        "ipm_podcast": [2.0, 0.0, 0.0, 4.0, 3.0, 1.0],
         "rank_wiktionary": [None, None, 1, 9, None, None],
     })
     top = data.top_words_by_source(table, size=1)
@@ -259,7 +259,6 @@ def test_top_words_by_source():
     assert top["Wikipedia"] == {"дом"}
     # A source without the word contributes nothing.
     assert top["Subtitles"] == set()
-    # Podcast forms count towards their dictionary word: 1 + 3 beats 2.
     assert top["Podcast"] == {"любить"}
     assert top["Wiktionary"] == {"лес"}
 

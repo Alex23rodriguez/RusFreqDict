@@ -167,8 +167,8 @@ the tie.
 
 ### Lemmatisation
 
-The Wikipedia and OpenSubtitles lists are surface forms, so `делаю`, `делал`
-and `делать` would each be a separate row. Both are lemmatised with
+The Wikipedia, OpenSubtitles and podcast counts are surface forms, so `делаю`, `делал`
+and `делать` would each be a separate row. All three are lemmatised with
 [pymorphy3](https://github.com/no-plagiarism/pymorphy3) (~12k words/s) so all
 inflections collapse onto one dictionary form before merging. The Pushkin and
 Wiktionary lists are already lemmas.

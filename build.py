@@ -505,6 +505,77 @@ def _log(message: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
+# The columns of the finished table, in order.
+COLUMNS = [
+    "lemma", "pos", "freq", "ipm", "log", "rank", "amount",
+    "freq_pushkin", "freq_wikipedia", "freq_opensub", "freq_podcast",
+    "ipm_pushkin", "ipm_wikipedia", "ipm_opensub", "ipm_podcast",
+    "amount_pushkin",
+    "doc_freq", "cd_score", "cd_rank",
+    "rank_wiktionary", "pos_wiktionary",
+    "gloss_en", "ipa", "audio",
+    "syllables", "length", "is_function_word",
+    "is_cognate",
+    "cognate_en", "cognate_es", "cognate_fr", "cognate_de", "cognate_it",
+    "in_anki",
+    "known",
+]
+
+
+def blend(frame: pl.DataFrame) -> pl.DataFrame:
+    """Set ``ipm``, the weighted sum of the per-corpus rates."""
+    weights = load_weights()
+    return frame.with_columns(
+        (
+            pl.col("ipm_pushkin") * weights["pushkin"]
+            + pl.col("ipm_wikipedia") * weights["wikipedia"]
+            + pl.col("ipm_opensub") * weights["opensub"]
+            + pl.col("ipm_podcast") * weights["podcast"]
+        ).alias("ipm")
+    )
+
+
+def rank_words(frame: pl.DataFrame) -> pl.DataFrame:
+    """Order the table by the configured ranking and set the rank columns."""
+    # `ipm` is the blended frequency; `cd_score` rewards a word for being
+    # spread across many films rather than repeated inside one.
+    frame = frame.with_columns(
+        pl.col("cd_score").rank(method="ordinal", descending=True)
+        .cast(pl.Int64).alias("cd_rank"),
+        pl.col("ipm").rank(method="ordinal", descending=True)
+        .cast(pl.Int64).alias("freq_rank"),
+    )
+
+    # "frequency" is the plain blended frequency; "cd" ranks purely by spread
+    # across films; "blend" averages the two ranks.
+    ranking, cd_weight = load_ranking()
+    if ranking == "frequency":
+        frame = frame.sort(["ipm", "lemma"], descending=[True, False])
+    elif ranking == "cd":
+        frame = frame.sort(["cd_score", "lemma"], descending=[True, False])
+    else:
+        # Both rank columns are "1 = best", so the blended rank is also
+        # "1 = best" and must be sorted ascending.
+        frame = frame.with_columns(
+            (
+                pl.col("freq_rank").cast(pl.Float64) * (1.0 - cd_weight)
+                + pl.col("cd_rank").cast(pl.Float64) * cd_weight
+            ).alias("blend_score")
+        ).sort(["blend_score", "lemma"], descending=[False, False])
+        frame = frame.drop("blend_score")
+
+    # Normalised 0..1 score for the API: the most common lemma scores 1.0.
+    max_ipm = frame["ipm"].max() or 1.0
+    return (
+        frame.drop("freq_rank")
+        .with_row_index("rank", offset=1)
+        .with_columns(
+            pl.col("rank").cast(pl.Int64),
+            (pl.col("ipm") / max_ipm).round(6).alias("freq"),
+        )
+    )
+
+
 def build(force_download: bool = False) -> pl.DataFrame:
     started = time.time()
     paths = sources.fetch_all(force=force_download)
@@ -544,20 +615,10 @@ def build(force_download: bool = False) -> pl.DataFrame:
     _log("fetching podcast episodes")
     podcast_pairs = sources.parse_rwm_transcripts(sources.fetch_rwm_episodes())
     _log(f"podcast fetched ({time.time() - started:.0f}s)")
-    podcast = (
-        pl.DataFrame(
-            {
-                "lemma": [
-                    strip_stress(w) if is_russian_word(w) else w
-                    for w, _ in podcast_pairs
-                ],
-                "count": [c for _, c in podcast_pairs],
-            }
-        )
-        .filter(pl.col("lemma").str.contains(r"[а-яёА-ЯЁ]"))
-        .group_by("lemma")
-        .agg(pl.col("count").sum().alias("freq_podcast"))
-    )
+    podcast_lemmas, podcast_counts = lemmatise_surface_counts(podcast_pairs, morph)
+    podcast = pl.DataFrame(
+        {"lemma": podcast_lemmas, "count": podcast_counts}
+    ).group_by("lemma").agg(pl.col("count").sum().alias("freq_podcast"))
 
     # --- contextual diversity (per-document frequency) -----------------------
     # The subtitle corpus is the only spoken-dialogue source, and its main
@@ -709,15 +770,7 @@ def build(force_download: bool = False) -> pl.DataFrame:
     )
 
     _log(f"merged ({time.time() - started:.0f}s)")
-    weights = load_weights()
-    frame = frame.with_columns(
-        (
-            pl.col("ipm_pushkin") * weights["pushkin"]
-            + pl.col("ipm_wikipedia") * weights["wikipedia"]
-            + pl.col("ipm_opensub") * weights["opensub"]
-            + pl.col("ipm_podcast") * weights["podcast"]
-        ).alias("ipm")
-    )
+    frame = blend(frame)
 
     # Attach the part of speech and function-word flag classified earlier.
     frame = frame.join(pos_frame, on="lemma", how="left", coalesce=True).with_columns(
@@ -779,40 +832,6 @@ def build(force_download: bool = False) -> pl.DataFrame:
         pl.col("cd_score").fill_null(0.0).alias("cd_score"),
     )
 
-    # The two candidate orderings. `ipm` is the blended frequency;
-    # `cd_score` rewards a word for being spread across many films rather
-    # than repeated inside one.
-    frame = frame.with_columns(
-        pl.col("cd_score")
-        .rank(method="ordinal", descending=True)
-        .cast(pl.Int64)
-        .alias("cd_rank")
-    )
-    frame = frame.with_columns(
-        pl.col("ipm")
-        .rank(method="ordinal", descending=True)
-        .cast(pl.Int64)
-        .alias("freq_rank")
-    )
-
-    # Final ordering. "frequency" is the plain blended frequency; "cd"
-    # ranks purely by spread across films; "blend" averages the two ranks.
-    ranking, cd_weight = load_ranking()
-    if ranking == "frequency":
-        frame = frame.sort(["ipm", "lemma"], descending=[True, False])
-    elif ranking == "cd":
-        frame = frame.sort(["cd_score", "lemma"], descending=[True, False])
-    else:
-        # Both rank columns are "1 = best", so the blended rank is also
-        # "1 = best" and must be sorted ascending.
-        frame = frame.with_columns(
-            (
-                pl.col("freq_rank").cast(pl.Float64) * (1.0 - cd_weight)
-                + pl.col("cd_rank").cast(pl.Float64) * cd_weight
-            ).alias("blend_score")
-        ).sort(["blend_score", "lemma"], descending=[False, False])
-        frame = frame.drop("blend_score")
-
     # The Anki flag is populated by a later hookup that reads the user's
     # Anki collection; until then every word is unmarked.
     frame = frame.with_columns(pl.lit(False).alias("in_anki"))
@@ -822,30 +841,9 @@ def build(force_download: bool = False) -> pl.DataFrame:
     # column here is only the default: every word starts as not known.
     frame = frame.with_columns(pl.lit(False).alias("known"))
 
-    # `rank` is assigned last so it reflects the final ordering.
-    frame = frame.with_row_index("rank", offset=1).with_columns(
-        pl.col("rank").cast(pl.Int64)
-    )
+    frame = rank_words(frame)
 
-    # Normalised 0..1 score for the API: the most common lemma scores 1.0.
-    max_ipm = frame["ipm"].max() or 1.0
-    frame = frame.with_columns((pl.col("ipm") / max_ipm).round(6).alias("freq"))
-
-    ordered = [
-        "lemma", "pos", "freq", "ipm", "log", "rank", "amount",
-        "freq_pushkin", "freq_wikipedia", "freq_opensub", "freq_podcast",
-        "ipm_pushkin", "ipm_wikipedia", "ipm_opensub", "ipm_podcast",
-        "amount_pushkin",
-        "doc_freq", "cd_score", "cd_rank",
-        "rank_wiktionary", "pos_wiktionary",
-        "gloss_en", "ipa", "audio",
-        "syllables", "length", "is_function_word",
-        "is_cognate",
-        "cognate_en", "cognate_es", "cognate_fr", "cognate_de", "cognate_it",
-        "in_anki",
-        "known",
-    ]
-    return frame.select(ordered)
+    return frame.select(COLUMNS)
 
 
 def main() -> None:

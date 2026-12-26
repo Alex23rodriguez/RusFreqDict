@@ -34,6 +34,7 @@ CORPUS_COLUMNS = {
     "Children's lit.": "ipm_pushkin",
     "Wikipedia": "ipm_wikipedia",
     "Subtitles": "ipm_opensub",
+    "Podcast": "ipm_podcast",
 }
 
 # Columns the explorer table shows, in order.
@@ -99,30 +100,6 @@ def load_known_words() -> set[str]:
     return KnownStore().all()
 
 
-def _podcast_by_lemma(table: pl.DataFrame) -> pl.DataFrame:
-    """The podcast counts, summed per dictionary form.
-
-    Unlike the other corpora, the podcast is stored in the table by surface
-    form ("люблю", "Москвы"), so its rows cannot be ranked as they are.
-    """
-    from pymorphy3 import MorphAnalyzer
-
-    morph = MorphAnalyzer()
-    forms = table.filter(pl.col("freq_podcast") > 0).select("lemma", "freq_podcast")
-    return (
-        forms.with_columns(
-            pl.Series(
-                "lemma",
-                [morph.parse(form.lower())[0].normal_form for form in forms["lemma"]],
-                dtype=pl.String,
-            )
-        )
-        .group_by("lemma")
-        .agg(pl.col("freq_podcast").sum().alias("score"))
-        .join(table.select("lemma", "rank"), on="lemma")
-    )
-
-
 def top_words_by_source(
     table: pl.DataFrame, size: int = TOP_PER_SOURCE
 ) -> dict[str, set[str]]:
@@ -137,7 +114,6 @@ def top_words_by_source(
         )
         for name, column in CORPUS_COLUMNS.items()
     }
-    scores["Podcast"] = _podcast_by_lemma(table)
     top = {
         name: set(
             frame.sort(["score", "rank"], descending=[True, False])
