@@ -173,6 +173,9 @@ and `делать` would each be a separate row. All three are lemmatised with
 inflections collapse onto one dictionary form before merging. The Pushkin and
 Wiktionary lists are already lemmas.
 
+See [docs/PODCAST_TRANSCRIPTS.md](docs/PODCAST_TRANSCRIPTS.md) for the plan to use
+full podcast transcripts.
+
 ## Schema
 
 `assets/data.parquet`:
